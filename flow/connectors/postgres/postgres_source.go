@@ -19,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/PeerDB-io/peerdb/flow/alerting"
+	"github.com/PeerDB-io/peerdb/flow/connectors/postgres/ddl"
 	"github.com/PeerDB-io/peerdb/flow/connectors/utils"
 	"github.com/PeerDB-io/peerdb/flow/connectors/utils/monitoring"
 	"github.com/PeerDB-io/peerdb/flow/generated/protos"
@@ -285,10 +286,7 @@ func pullCore[Items model.Items](
 		}
 	}()
 
-	slotName := GetDefaultSlotName(req.FlowJobName)
-	if req.OverrideReplicationSlotName != "" {
-		slotName = req.OverrideReplicationSlotName
-	}
+	slotName := GetSlotName(req.FlowJobName, req.OverrideReplicationSlotName)
 
 	publicationName := GetDefaultPublicationName(req.FlowJobName)
 	if req.OverridePublicationName != "" {
@@ -331,6 +329,10 @@ func pullCore[Items model.Items](
 	if err != nil {
 		return fmt.Errorf("failed to get get setting for sourceSchemaAsDestinationColumn: %w", err)
 	}
+	sourceSchemaFromInheritanceChild, err := internal.PeerDBPostgresSourceSchemaFromInheritanceChild(ctx, req.Env)
+	if err != nil {
+		return fmt.Errorf("failed to get setting for sourceSchemaFromInheritanceChild: %w", err)
+	}
 	originMetaAsDestinationColumn, err := internal.PeerDBOriginMetaAsDestinationColumn(ctx, req.Env)
 	if err != nil {
 		return fmt.Errorf("failed to get get setting for originMetaAsDestinationColumn: %w", err)
@@ -362,11 +364,13 @@ func pullCore[Items model.Items](
 		FastProcessJsonColumns:                   fastProcessJsonColumns,
 		HandleInheritanceForNonPartitionedTables: handleInheritanceForNonPartitionedTables,
 		SourceSchemaAsDestinationColumn:          sourceSchemaAsDestinationColumn,
+		SourceSchemaFromInheritanceChild:         sourceSchemaFromInheritanceChild,
 		OriginMetaAsDestinationColumn:            originMetaAsDestinationColumn,
 		InternalVersion:                          req.InternalVersion,
 		Flags:                                    req.Flags,
 		NativeJSONEnabled:                        nativeJSONEnabled,
 		ReplicateTruncate:                        req.ReplicateTruncate,
+		ReplicateDDL:                             req.ReplicateDDL,
 	})
 	if err != nil {
 		c.logger.Error("error creating cdc source", slog.Any("error", err))
@@ -799,10 +803,7 @@ func (c *PostgresConnector) SetupReplication(
 		return model.SetupReplicationResult{}, fmt.Errorf("invalid flow job name: `%s`, it should be ^[a-z_][a-z0-9_]*$", req.FlowJobName)
 	}
 
-	slotName := GetDefaultSlotName(req.FlowJobName)
-	if req.ExistingReplicationSlotName != "" {
-		slotName = req.ExistingReplicationSlotName
-	}
+	slotName := GetSlotName(req.FlowJobName, req.ExistingReplicationSlotName)
 
 	publicationName := GetDefaultPublicationName(req.FlowJobName)
 	if req.ExistingPublicationName != "" {
@@ -849,9 +850,28 @@ func (c *PostgresConnector) SetupReplication(
 	})
 	defer stopSlotCreateWarning()
 
+	var srcTables []string
+	if req.ReplicateDdl {
+		// DDL capture must exist before the slot does, or DDL after the slot's starting point is lost.
+		srcTables = slices.Collect(maps.Keys(req.TableNameMapping))
+		if err := ddl.CheckCapture(ctx, c.conn, srcTables); err != nil {
+			return model.SetupReplicationResult{}, err
+		}
+	}
+
 	// Create the replication slot and publication
-	return c.createSlotAndPublication(ctx, exists, slotName, publicationName, tableNameMapping,
+	res, err := c.createSlotAndPublication(ctx, exists, slotName, publicationName, tableNameMapping,
 		req.DoInitialSnapshot, skipSnapshotExport, req.Env)
+	if err != nil {
+		return res, err
+	}
+	if req.ReplicateDdl {
+		// the state replicated DDL starts from, on the stream right after the slot's starting point
+		if err := ddl.TrackTables(ctx, c.conn, srcTables); err != nil {
+			return model.SetupReplicationResult{}, err
+		}
+	}
+	return res, nil
 }
 
 func (c *PostgresConnector) PullFlowCleanup(ctx context.Context, jobName string) error {
@@ -876,7 +896,7 @@ func (c *PostgresConnector) PullFlowCleanup(ctx context.Context, jobName string)
 
 	if publicationExists {
 		if _, err := c.conn.Exec(
-			ctx, "DROP PUBLICATION IF EXISTS "+publicationName,
+			ctx, "DROP PUBLICATION IF EXISTS "+common.QuoteIdentifier(publicationName),
 		); err != nil && !shared.IsSQLStateError(err, pgerrcode.ReadOnlySQLTransaction) {
 			return fmt.Errorf("error dropping publication: %w", err)
 		}
@@ -1134,6 +1154,9 @@ func (c *PostgresConnector) AddTablesToReplication(ctx context.Context, req *pro
 		}
 	}
 
+	if req.ReplicateDdl {
+		return ddl.TrackTables(ctx, c.conn, additionalSrcTables)
+	}
 	return nil
 }
 

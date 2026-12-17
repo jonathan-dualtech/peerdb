@@ -1,17 +1,23 @@
 package connpostgres
 
 import (
+	"encoding/binary"
+	"fmt"
+	"log/slog"
 	"testing"
 
 	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/sdk/log"
 
+	"github.com/PeerDB-io/peerdb/flow/connectors/postgres/ddl"
 	"github.com/PeerDB-io/peerdb/flow/generated/protos"
 	"github.com/PeerDB-io/peerdb/flow/model"
 	"github.com/PeerDB-io/peerdb/flow/otel_metrics"
 	pkg_pg "github.com/PeerDB-io/peerdb/flow/pkg/postgres"
 	"github.com/PeerDB-io/peerdb/flow/shared"
+	"github.com/PeerDB-io/peerdb/flow/shared/exceptions"
 	"github.com/PeerDB-io/peerdb/flow/shared/types"
 )
 
@@ -35,30 +41,42 @@ func TestWrapNonObjectJSONResolvesDomains(t *testing.T) {
 	require.False(t, shouldWrapJSONColumn(jsonbDomainOID, "j", nil, flags, version, true, nil))
 }
 
-// TestShouldWrapNonObjectJSONArrays checks that json[]/jsonb[] columns take the array gate: their elements wrap
-// for an explicit Array(JSON) or Array(Nullable(JSON)) destination type from InternalVersion_WrapJSONArrayElements
-// on, and never without one, as the column is then a String.
+// TestShouldWrapNonObjectJSONArrays checks when json[]/jsonb[] elements wrap: for an Array override, or by default.
 func TestShouldWrapNonObjectJSONArrays(t *testing.T) {
 	t.Parallel()
 
 	flags := []string{shared.Flag_ClickHouseJSONSupported}
 	latest := shared.InternalVersion_Latest
-	before := shared.InternalVersion_WrapJSONArrayElements - 1
+	beforeWrap := shared.InternalVersion_WrapJSONArrayElements - 1
+	beforeDefault := shared.InternalVersion_JSONArrayAsArrayJSON - 1
 	arrayOverride := []*protos.ColumnSetting{{SourceName: "j", DestinationType: "Array(JSON)"}}
 	nullableArrayOverride := []*protos.ColumnSetting{{SourceName: "j", DestinationType: "Array(Nullable(JSON))"}}
 	stringOverride := []*protos.ColumnSetting{{SourceName: "j", DestinationType: "String"}}
 
+	// explicit destination types
 	require.True(t, shouldWrapJSONColumn(pgtype.JSONArrayOID, "j", nil, flags, latest, true, arrayOverride))
 	require.True(t, shouldWrapJSONColumn(pgtype.JSONBArrayOID, "j", nil, flags, latest, false, arrayOverride))
 	require.True(t, shouldWrapJSONColumn(pgtype.JSONBArrayOID, "j", nil, flags, latest, false, nullableArrayOverride))
-	require.False(t, shouldWrapJSONColumn(pgtype.JSONBArrayOID, "j", nil, flags, before, true, arrayOverride))
-	require.False(t, shouldWrapJSONColumn(pgtype.JSONBArrayOID, "j", nil, flags, latest, true, nil))
+	require.True(t, shouldWrapJSONColumn(pgtype.JSONBArrayOID, "j", nil, flags, beforeDefault, false, arrayOverride))
+	require.False(t, shouldWrapJSONColumn(pgtype.JSONBArrayOID, "j", nil, flags, beforeWrap, true, arrayOverride))
 	require.False(t, shouldWrapJSONColumn(pgtype.JSONBArrayOID, "j", nil, flags, latest, true, stringOverride))
 	require.False(t, shouldWrapJSONColumn(pgtype.TextArrayOID, "j", nil, flags, latest, true, arrayOverride))
-	// a domain over jsonb[] is left alone: the snapshot path reads it as text
+
+	// the default mapping
+	require.True(t, shouldWrapJSONColumn(pgtype.JSONArrayOID, "j", nil, flags, latest, true, nil))
+	require.True(t, shouldWrapJSONColumn(pgtype.JSONBArrayOID, "j", nil, flags, latest, true, nil))
+	require.False(t, shouldWrapJSONColumn(pgtype.JSONBArrayOID, "j", nil, flags, latest, false, nil))
+	require.False(t, shouldWrapJSONColumn(pgtype.JSONBArrayOID, "j", nil, flags, beforeDefault, true, nil))
+	require.False(t, shouldWrapJSONColumn(pgtype.JSONBArrayOID, "j", nil, nil, latest, true, nil))
+	require.False(t, shouldWrapJSONColumn(pgtype.TextArrayOID, "j", nil, flags, latest, true, nil))
+
+	// a domain over jsonb[] wraps like jsonb[]: CDC sees the domain OID, the snapshot sees the base type's
 	const jsonbArrayDomainOID uint32 = 70003
 	domains := map[uint32]pkg_pg.CustomDataType{jsonbArrayDomainOID: {Name: "jdocs", BaseOID: pgtype.JSONBArrayOID}}
-	require.False(t, shouldWrapJSONColumn(jsonbArrayDomainOID, "j", domains, flags, latest, true, arrayOverride))
+	require.True(t, shouldWrapJSONColumn(jsonbArrayDomainOID, "j", domains, flags, latest, true, arrayOverride))
+	require.True(t, shouldWrapJSONColumn(jsonbArrayDomainOID, "j", domains, flags, latest, true, nil))
+	require.False(t, shouldWrapJSONColumn(jsonbArrayDomainOID, "j", domains, flags, latest, true, stringOverride))
+	require.False(t, shouldWrapJSONColumn(jsonbArrayDomainOID, "j", domains, flags, beforeDefault, true, nil))
 }
 
 func newTestCDCSource(t *testing.T) *PostgresCDCSource {
@@ -86,6 +104,80 @@ func TestProcessMessageInvalidMessage(t *testing.T) {
 	require.Nil(t, rec)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "error parsing logical message (msgType=\"S\", walStart=0/1)")
+}
+
+// ddlPayload is a captured ALTER TABLE describing relids 10 and 20.
+var ddlPayload = fmt.Sprintf(`{"v": %d, "tag": "ALTER TABLE", "tables": [{"oid": "10"}, {"oid": "20"}]}`, ddl.Version)
+
+// ddlMessage encodes a transactional pgoutput 'M' message at LSN 0x10.
+func ddlMessage(prefix string, content []byte) []byte {
+	b := []byte{'M', 1}
+	b = binary.BigEndian.AppendUint64(b, 0x10)
+	b = append(b, prefix...)
+	b = append(b, 0)
+	b = binary.BigEndian.AppendUint32(b, uint32(len(content)))
+	return append(b, content...)
+}
+
+func TestProcessDDLMessage(t *testing.T) {
+	process := func(p *PostgresCDCSource, data []byte) (model.Record[model.RecordItems], error) {
+		xld := pglogrepl.XLogData{WALStart: 0x10, ServerWALEnd: 0x20, WALData: data}
+		return processMessage(t.Context(), p, model.NewCDCStream[model.RecordItems](0), xld, xld.WALStart, 0,
+			qProcessor{}, map[string]struct{}{})
+	}
+
+	p := newTestCDCSource(t)
+	p.customTypeMapping = map[uint32]pkg_pg.CustomDataType{} // no connection to fetch it from
+	p.replicateDDL = true
+	p.srcTableIDNameMapping = map[uint32]string{10: "app.t1"}
+	rec, err := process(p, ddlMessage(ddl.MessagePrefix, []byte(ddlPayload)))
+	require.NoError(t, err)
+	ddlRec, ok := rec.(*model.DDLRecord[model.RecordItems])
+	require.True(t, ok, "got %T", rec)
+	require.JSONEq(t, ddlPayload, ddlRec.Payload)
+	require.Equal(t, int64(0x10), ddlRec.CheckpointID)
+	require.Equal(t, map[uint32]string{10: "app.t1"}, ddlRec.MirroredTables, "only mirrored relids are kept")
+
+	// a message this PeerDB cannot read stops the pull, rather than losing its DDL
+	_, err = process(p, ddlMessage(ddl.MessagePrefix, []byte(`garbage`)))
+	require.ErrorContains(t, err, "cannot read the DDL message at LSN 0/10: invalid DDL message")
+	// so does a message of another version, captured before an upgrade
+	_, err = process(p, ddlMessage(ddl.MessagePrefix, fmt.Appendf(nil, `{"v": %d, "tag": "ALTER TABLE"}`, ddl.Version+1)))
+	var ddlErr *exceptions.DDLReplicationError
+	require.ErrorAs(t, err, &ddlErr)
+	require.True(t, ddlErr.Blocking)
+	require.EqualError(t, err, fmt.Sprintf("DDL replication: cannot read the DDL message at LSN 0/10: DDL message version %d,"+
+		" this PeerDB understands version %d", ddl.Version+1, ddl.Version))
+
+	// other prefixes, and mirrors that do not replicate DDL, get ordinary MessageRecords
+	rec, err = process(p, ddlMessage("other", []byte(ddlPayload)))
+	require.NoError(t, err)
+	require.IsType(t, &model.MessageRecord[model.RecordItems]{}, rec)
+	p.replicateDDL = false
+	rec, err = process(p, ddlMessage(ddl.MessagePrefix, []byte(ddlPayload)))
+	require.NoError(t, err)
+	require.IsType(t, &model.MessageRecord[model.RecordItems]{}, rec)
+}
+
+// The child-to-parent map and relkinds ddl.Decoded.FollowHierarchy returns are the ones the pull
+// routes rows with from the message on.
+func TestProcessDDLMessageFollowsHierarchy(t *testing.T) {
+	p := newTestCDCSource(t)
+	p.customTypeMapping = map[uint32]pkg_pg.CustomDataType{}
+	p.replicateDDL = true
+	p.srcTableIDNameMapping = map[uint32]string{10: "App.Parent", 20: "App.Base"}
+	p.childToParentRelIDMapping = map[uint32]uint32{11: 10}
+	p.idToRelKindMap = map[uint32]byte{30: 'r'}
+	p.handleInheritanceForNonPartitionedTables = true
+	payload := fmt.Sprintf(`{"v": %d, "tag": "ALTER TABLE", "tables": [
+		{"oid": "10", "post": {"relkind": "p", "children": [{"oid": "12"}]}},
+		{"oid": "21", "post": {"relkind": "r", "parents": [{"oid": "20"}]}}]}`, ddl.Version)
+	xld := pglogrepl.XLogData{WALStart: 0x10, ServerWALEnd: 0x20, WALData: ddlMessage(ddl.MessagePrefix, []byte(payload))}
+	_, err := processMessage(t.Context(), p, model.NewCDCStream[model.RecordItems](0), xld, xld.WALStart, 0,
+		qProcessor{}, map[string]struct{}{})
+	require.NoError(t, err)
+	require.Equal(t, map[uint32]uint32{12: 10, 21: 20}, p.childToParentRelIDMapping)
+	require.Equal(t, map[uint32]byte{10: 'p', 20: 'r', 30: 'r'}, p.idToRelKindMap)
 }
 
 // TestDefaultExprFromPostgresMissingValue feeds in scalar values extracted from attmissingval; want
@@ -152,6 +244,18 @@ func TestDefaultExprFromPostgresMissingValue(t *testing.T) {
 			name: "text not wrapped", value: `"dark"`, qkind: types.QValueKindString,
 			wrapNonObjectJSON: true, want: `'"dark"'`,
 		},
+		// json arrays: only an Array(JSON) column takes a default, with each element wrapped
+		{
+			name: "jsonb array wrapped", value: `[{"a": 1}, "dark", 2, null, [1]]`, qkind: types.QValueKindArrayJSONB,
+			wrapNonObjectJSON: true,
+			want:              `JSONExtract('[{"a": 1},{"_value":"dark"},{"_value":2},{"_value":null},{"_value":[1]}]', 'Array(JSON)')`,
+		},
+		{
+			name: "json empty array wrapped", value: `[]`, qkind: types.QValueKindArrayJSON,
+			wrapNonObjectJSON: true, want: `JSONExtract('[]', 'Array(JSON)')`,
+		},
+		{name: "jsonb array as string column", value: `[{"a": 1}]`, qkind: types.QValueKindArrayJSONB},
+		{name: "jsonb array malformed", value: `{"a": 1}`, qkind: types.QValueKindArrayJSONB, wrapNonObjectJSON: true},
 		{
 			name: "hstore canonicalized", value: `{"z": "<&>", "a": null}`,
 			qkind: types.QValueKindHStore, want: `'{"a":null,"z":"\\u003c\\u0026\\u003e"}'`,
@@ -189,9 +293,36 @@ func TestDefaultExprFromPostgresMissingValue(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			literal, ok := defaultExprFromPostgresMissingValue(tc.value, tc.qkind, tc.wrapNonObjectJSON)
+			literal, ok := defaultExprFromPostgresMissingValue(tc.value, tc.qkind, tc.wrapNonObjectJSON, false, nil)
 			require.Equal(t, tc.want != "", ok)
 			require.Equal(t, tc.want, literal)
 		})
 	}
+}
+
+func TestProcessUpdateMessageKeepsUnchangedToastOnKeyChange(t *testing.T) {
+	t.Parallel()
+	p := &PostgresCDCSource{
+		PostgresConnector:     &PostgresConnector{logger: log.NewStructuredLogger(slog.Default())},
+		srcTableIDNameMapping: map[uint32]string{1: "s.t"},
+		tableNameMapping:      map[string]model.SourceTableMapping{"s.t": {Name: "d.t"}},
+		relationMessageMapping: model.RelationMessageMapping{1: {RelationID: 1, Columns: []*pglogrepl.RelationMessageColumn{
+			{Name: "id", DataType: 23, Flags: 1}, {Name: "big", DataType: 25},
+		}}},
+	}
+	update := func(oldType uint8, old *pglogrepl.TupleDataColumn) *model.UpdateRecord[model.PgItems] {
+		rec, err := processUpdateMessage(p, 0, &pglogrepl.UpdateMessage{
+			RelationID: 1, OldTupleType: oldType,
+			OldTuple: &pglogrepl.TupleData{Columns: []*pglogrepl.TupleDataColumn{{DataType: 't', Data: []byte("1")}, old}},
+			NewTuple: &pglogrepl.TupleData{Columns: []*pglogrepl.TupleDataColumn{{DataType: 't', Data: []byte("2")}, {DataType: 'u'}}},
+		}, pgProcessor{}, nil, map[string]struct{}{})
+		require.NoError(t, err)
+		return rec.(*model.UpdateRecord[model.PgItems])
+	}
+	k := update(pglogrepl.UpdateMessageTupleTypeKey, &pglogrepl.TupleDataColumn{DataType: 'n'})
+	require.Contains(t, k.UnchangedToastColumns, "big")
+	require.NotContains(t, k.NewItems.ColToVal, "big")
+	o := update(pglogrepl.UpdateMessageTupleTypeOld, &pglogrepl.TupleDataColumn{DataType: 't', Data: []byte("x")})
+	require.NotContains(t, o.UnchangedToastColumns, "big")
+	require.Equal(t, []byte("x"), o.NewItems.ColToVal["big"])
 }

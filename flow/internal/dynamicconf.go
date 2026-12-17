@@ -140,7 +140,7 @@ var DynamicSettings = [...]*protos.DynamicSetting{
 	{
 		Name:             "PEERDB_AVRO_NULLABLE_LAX",
 		Description:      "Make all columns nullable in initial load Avro schema (disables strict nullable checking)",
-		DefaultValue:     "false",
+		DefaultValue:     "true",
 		ValueType:        protos.DynconfValueType_BOOL,
 		ApplyMode:        protos.DynconfApplyMode_APPLY_MODE_NEW_MIRROR,
 		TargetForSetting: protos.DynconfTarget_ALL,
@@ -385,7 +385,8 @@ var DynamicSettings = [...]*protos.DynamicSetting{
 		Name: "PEERDB_CLICKHOUSE_ENABLE_JSON",
 		Description: "Map JSON datatype from source to JSON in ClickHouse instead of String. Postgres/MySQL values that " +
 			"are not objects (scalars, arrays) are wrapped as {\"_value\": ...}, since ClickHouse JSON only accepts " +
-			"objects at the top level; a JSON null lands as {} because ClickHouse JSON drops null paths",
+			"objects at the top level; a JSON null lands as {} because ClickHouse JSON drops null paths. Postgres " +
+			"json[]/jsonb[] become Array(JSON), Array(Nullable(JSON)) with PEERDB_NULLABLE, with elements wrapped the same way",
 		DefaultValue:     "false",
 		ValueType:        protos.DynconfValueType_BOOL,
 		ApplyMode:        protos.DynconfApplyMode_APPLY_MODE_NEW_MIRROR,
@@ -457,6 +458,14 @@ var DynamicSettings = [...]*protos.DynamicSetting{
 		TargetForSetting: protos.DynconfTarget_CLICKHOUSE,
 	},
 	{
+		Name:             "PEERDB_SNAPSHOT_NO_PROGRESS_TIMEOUT_HOURS",
+		Description:      "Fail the initial load when no partition completed for this many hours, 0 disables the check",
+		DefaultValue:     "72",
+		ValueType:        protos.DynconfValueType_UINT,
+		ApplyMode:        protos.DynconfApplyMode_APPLY_MODE_IMMEDIATE,
+		TargetForSetting: protos.DynconfTarget_ALL,
+	},
+	{
 		Name:             "PEERDB_SKIP_SNAPSHOT_EXPORT",
 		Description:      "This avoids initial load failing due to connectivity drops, but risks data consistency unless precautions are taken",
 		DefaultValue:     "false",
@@ -472,6 +481,16 @@ var DynamicSettings = [...]*protos.DynamicSetting{
 		ValueType:        protos.DynconfValueType_BOOL,
 		ApplyMode:        protos.DynconfApplyMode_APPLY_MODE_NEW_MIRROR,
 		TargetForSetting: protos.DynconfTarget_ALL,
+	},
+	{
+		Name: "PEERDB_POSTGRES_SOURCE_SCHEMA_FROM_INHERITANCE_CHILD",
+		Description: "Experimental. Effective only with PEERDB_SOURCE_SCHEMA_AS_DESTINATION_COLUMN and " +
+			"PEERDB_POSTGRES_CDC_HANDLE_INHERITANCE_FOR_NON_PARTITIONED_TABLES enabled, rows of " +
+			"inheritance child tables propagate their own table's schema instead of the root table's. ",
+		DefaultValue:     "false",
+		ValueType:        protos.DynconfValueType_BOOL,
+		ApplyMode:        protos.DynconfApplyMode_APPLY_MODE_NEW_MIRROR,
+		TargetForSetting: protos.DynconfTarget_CLICKHOUSE,
 	},
 	{
 		Name:             "PEERDB_ORIGIN_METADATA_AS_DESTINATION_COLUMN",
@@ -565,6 +584,15 @@ var DynamicSettings = [...]*protos.DynamicSetting{
 		TargetForSetting: protos.DynconfTarget_POSTGRES,
 	},
 	{
+		Name: "PEERDB_PG_DDL_REPLICATION",
+		Description: "Allow Postgres-to-Postgres mirrors to replicate DDL (postgres_cdc_config.replicate_ddl), " +
+			"captured on the source with event triggers.",
+		DefaultValue:     "false",
+		ValueType:        protos.DynconfValueType_BOOL,
+		ApplyMode:        protos.DynconfApplyMode_APPLY_MODE_NEW_MIRROR,
+		TargetForSetting: protos.DynconfTarget_POSTGRES,
+	},
+	{
 		Name:             "PEERDB_MYSQL_EVENT_CACHE_COUNT",
 		Description:      "Maximum number of events the MySQL Go driver loads in memory at once, useful when pushing large rows",
 		DefaultValue:     "10240",
@@ -612,6 +640,15 @@ var DynamicSettings = [...]*protos.DynamicSetting{
 		Description: "Number of normalized batches to retain in raw table. After normalize, batches older " +
 			"than normalize_batch_id minus this value are deleted. 0 disables cleanup",
 		DefaultValue:     "0",
+		ValueType:        protos.DynconfValueType_INT,
+		ApplyMode:        protos.DynconfApplyMode_APPLY_MODE_IMMEDIATE,
+		TargetForSetting: protos.DynconfTarget_POSTGRES,
+	},
+	{
+		Name: "PEERDB_POSTGRES_NORMALIZE_PARALLELISM",
+		Description: "How many destination tables of a CDC batch are normalized at once, each on its own connection. " +
+			"Above 1, tables commit separately and the batch counts as normalized once all have. 1 applies a batch in one transaction",
+		DefaultValue:     "1",
 		ValueType:        protos.DynconfValueType_INT,
 		ApplyMode:        protos.DynconfApplyMode_APPLY_MODE_IMMEDIATE,
 		TargetForSetting: protos.DynconfTarget_POSTGRES,
@@ -1099,12 +1136,28 @@ func PeerDBClickHouseInitialLoadAllowNonEmptyTables(ctx context.Context, env map
 	return dynamicConfBool(ctx, env, "PEERDB_CLICKHOUSE_INITIAL_LOAD_ALLOW_NON_EMPTY_TABLES")
 }
 
+func PeerDBSnapshotNoProgressTimeoutHours(ctx context.Context, env map[string]string) (uint32, error) {
+	return dynamicConfUnsigned[uint32](ctx, env, "PEERDB_SNAPSHOT_NO_PROGRESS_TIMEOUT_HOURS")
+}
+
 func PeerDBSkipSnapshotExport(ctx context.Context, env map[string]string) (bool, error) {
 	return dynamicConfBool(ctx, env, "PEERDB_SKIP_SNAPSHOT_EXPORT")
 }
 
 func PeerDBSourceSchemaAsDestinationColumn(ctx context.Context, env map[string]string) (bool, error) {
 	return dynamicConfBool(ctx, env, "PEERDB_SOURCE_SCHEMA_AS_DESTINATION_COLUMN")
+}
+
+func PeerDBPostgresSourceSchemaFromInheritanceChild(ctx context.Context, env map[string]string) (bool, error) {
+	for _, required := range []func(context.Context, map[string]string) (bool, error){
+		PeerDBSourceSchemaAsDestinationColumn,
+		PeerDBPostgresCDCHandleInheritanceForNonPartitionedTables,
+	} {
+		if enabled, err := required(ctx, env); err != nil || !enabled {
+			return false, err
+		}
+	}
+	return dynamicConfBool(ctx, env, "PEERDB_POSTGRES_SOURCE_SCHEMA_FROM_INHERITANCE_CHILD")
 }
 
 func PeerDBOriginMetaAsDestinationColumn(ctx context.Context, env map[string]string) (bool, error) {
@@ -1143,6 +1196,10 @@ func PeerDBPGAutomatedSchemaDump(ctx context.Context, env map[string]string) (bo
 	return dynamicConfBool(ctx, env, "PEERDB_PG_AUTOMATED_SCHEMA_DUMP")
 }
 
+func PeerDBPGDDLReplication(ctx context.Context, env map[string]string) (bool, error) {
+	return dynamicConfBool(ctx, env, "PEERDB_PG_DDL_REPLICATION")
+}
+
 func PeerDBMongoDBExcludedOperationTypes(ctx context.Context, env map[string]string) ([]string, error) {
 	value, err := dynLookup(ctx, env, "PEERDB_MONGODB_EXCLUDED_OPERATION_TYPES")
 	if err != nil {
@@ -1163,6 +1220,10 @@ func PeerDBMongoDBSampledObjectIDPartitioning(ctx context.Context, env map[strin
 
 func PeerDBPostgresRawBatchCleanupThreshold(ctx context.Context, env map[string]string) (int64, error) {
 	return dynamicConfSigned[int64](ctx, env, "PEERDB_POSTGRES_RAW_BATCH_CLEANUP_THRESHOLD")
+}
+
+func PeerDBPostgresNormalizeParallelism(ctx context.Context, env map[string]string) (int, error) {
+	return dynamicConfSigned[int](ctx, env, "PEERDB_POSTGRES_NORMALIZE_PARALLELISM")
 }
 
 func PeerDBMongoDBNumParallelDecodeThreads(ctx context.Context, env map[string]string) (int64, error) {

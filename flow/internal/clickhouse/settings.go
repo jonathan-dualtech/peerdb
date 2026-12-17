@@ -25,6 +25,9 @@ const (
 	SettingThrowOnMaxPartitionsPerInsertBlock         CHSetting = "throw_on_max_partitions_per_insert_block"
 	SettingParallelDistributedInsertSelect            CHSetting = "parallel_distributed_insert_select"
 	SettingMaxTableSizeToDrop                         CHSetting = "max_table_size_to_drop"
+	SettingLightweightDeletesSync                     CHSetting = "lightweight_deletes_sync"
+	SettingLightweightDeleteMode                      CHSetting = "lightweight_delete_mode"
+	SettingDateTimeOverflowBehavior                   CHSetting = "date_time_overflow_behavior"
 )
 
 // CHSettingMinVersions maps setting names to their minimum required ClickHouse versions that PeerDB supports.
@@ -36,6 +39,9 @@ var CHSettingMinVersions = map[CHSetting]chproto.Version{
 	SettingJsonTypeEscapeDotsInKeys:                   {Major: 25, Minor: 8, Patch: 0},
 	SettingTypeJsonSkipDuplicatedPaths:                {Major: 24, Minor: 8, Patch: 0},
 	SettingMaxTableSizeToDrop:                         {Major: 23, Minor: 12, Patch: 0},
+	SettingLightweightDeletesSync:                     {Major: 24, Minor: 4, Patch: 0},
+	SettingLightweightDeleteMode:                      {Major: 25, Minor: 5, Patch: 1},
+	SettingDateTimeOverflowBehavior:                   {Major: 23, Minor: 10, Patch: 0},
 }
 
 type CHSetting string

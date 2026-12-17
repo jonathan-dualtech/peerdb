@@ -31,6 +31,7 @@ import (
 	connclickhouse "github.com/PeerDB-io/peerdb/flow/connectors/clickhouse"
 	connmongo "github.com/PeerDB-io/peerdb/flow/connectors/mongo"
 	connpostgres "github.com/PeerDB-io/peerdb/flow/connectors/postgres"
+	"github.com/PeerDB-io/peerdb/flow/connectors/postgres/ddl"
 	"github.com/PeerDB-io/peerdb/flow/e2eshared"
 	"github.com/PeerDB-io/peerdb/flow/generated/protos"
 	"github.com/PeerDB-io/peerdb/flow/internal"
@@ -279,6 +280,77 @@ func (s APITestSuite) TestPostgresValidation_Pass() {
 	require.NoError(s.t, err)
 	require.NotNil(s.t, response)
 	require.Equal(s.t, protos.ValidatePeerStatus_VALID, response.Status)
+}
+
+func (s APITestSuite) TestPostgresDDLCaptureCheck() {
+	if _, ok := s.source.(*PostgresSource); !ok {
+		s.t.Skip("checks the ancillary Postgres peer, only started for Postgres sources")
+	}
+	ctx := s.t.Context()
+	cfg := internal.GetAncillaryPostgresConfigFromEnv()
+	connect := func(database string) *pgx.Conn {
+		conn, err := pgx.Connect(ctx, fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s",
+			cfg.Host, cfg.Port, cfg.User, cfg.Password, database))
+		require.NoError(s.t, err)
+		return conn
+	}
+	// a database of its own, because capture's event triggers apply to a whole database
+	admin := connect(cfg.Database)
+	dbName := "ddlcheck_" + strings.ToLower(common.RandomString(8))
+	role, other := dbName+"_user", dbName+"_other"
+	// CREATE and DROP DATABASE refuse to run in the implicit transaction of a multi-statement query
+	_, err := admin.Exec(ctx, "CREATE DATABASE "+dbName)
+	require.NoError(s.t, err)
+	_, err = admin.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD 'ddlcheck'; CREATE ROLE %s LOGIN PASSWORD 'ddlcheck'",
+		role, other))
+	require.NoError(s.t, err)
+	s.t.Cleanup(func() {
+		ctx := context.WithoutCancel(ctx)
+		_, err := admin.Exec(ctx, fmt.Sprintf("DROP DATABASE %s WITH (FORCE)", dbName))
+		require.NoError(s.t, err)
+		_, err = admin.Exec(ctx, fmt.Sprintf("DROP ROLE %s; DROP ROLE %s", role, other))
+		require.NoError(s.t, err)
+		require.NoError(s.t, admin.Close(ctx))
+	})
+
+	check := func(user string, password string) (*protos.PostgresDDLCaptureCheckResponse, error) {
+		peerConfig := proto.CloneOf(cfg)
+		peerConfig.User, peerConfig.Password, peerConfig.Database = user, password, dbName
+		return s.CheckPostgresDDLCapture(ctx, &protos.PostgresDDLCaptureCheckRequest{
+			Peer: &protos.Peer{
+				Name:   "ddlcheck",
+				Type:   protos.DBType_POSTGRES,
+				Config: &protos.Peer_PostgresConfig{PostgresConfig: peerConfig},
+			},
+		})
+	}
+
+	response, err := check(role, "ddlcheck")
+	require.NoError(s.t, err)
+	require.False(s.t, response.Ready)
+	require.Contains(s.t, response.Message, "DDL capture is not installed on the source database")
+	require.Equal(s.t, int32(ddl.Version), response.Version)
+
+	conn := connect(dbName)
+	InstallDDLCapture(s.t, conn, role)
+	require.NoError(s.t, conn.Close(ctx))
+
+	response, err = check(role, "ddlcheck")
+	require.NoError(s.t, err)
+	require.True(s.t, response.Ready, response.Message)
+	require.Empty(s.t, response.Message)
+	require.Equal(s.t, int32(ddl.Version), response.Version)
+
+	// the script grants to the user it was rendered for, not to every user
+	response, err = check(other, "ddlcheck")
+	require.NoError(s.t, err)
+	require.False(s.t, response.Ready)
+	require.Contains(s.t, response.Message, "the source peer's user may not use DDL capture")
+
+	_, err = check(role, "wrong")
+	grpcStatus, ok := status.FromError(err)
+	require.True(s.t, ok, "expected error to be gRPC status: %v", err)
+	require.Equal(s.t, codes.FailedPrecondition, grpcStatus.Code())
 }
 
 func (s APITestSuite) TestClickHouseMirrorValidation_Pass() {
@@ -1979,7 +2051,17 @@ func (s APITestSuite) TestResyncWithSnapshotConfigOnPausedPipe() {
 	})
 	RequireEqualTables(s.ch, tableName, cols)
 
-	// add a row so the resync has something to snapshot
+	// Pause the flow.
+	_, err = s.FlowStateChange(s.t.Context(), &protos.FlowStateChangeRequest{
+		FlowJobName:        flowConnConfig.FlowJobName,
+		RequestedFlowState: protos.FlowStatus_STATUS_PAUSED,
+	})
+	require.NoError(s.t, err)
+	EnvWaitFor(s.t, env, time.Minute, "wait for mirror to pause", func() bool {
+		return env.GetFlowStatus(s.t) == protos.FlowStatus_STATUS_PAUSED
+	})
+
+	// Insert while paused, so the row can only reach the destination through the resync snapshot.
 	switch s.source.(type) {
 	case *PostgresSource, *MySqlSource:
 		require.NoError(s.t, s.source.Exec(s.t.Context(),
@@ -1991,16 +2073,6 @@ func (s APITestSuite) TestResyncWithSnapshotConfigOnPausedPipe() {
 		require.NoError(s.t, err)
 		require.True(s.t, res.Acknowledged)
 	}
-
-	// Pause the flow.
-	_, err = s.FlowStateChange(s.t.Context(), &protos.FlowStateChangeRequest{
-		FlowJobName:        flowConnConfig.FlowJobName,
-		RequestedFlowState: protos.FlowStatus_STATUS_PAUSED,
-	})
-	require.NoError(s.t, err)
-	EnvWaitFor(s.t, env, time.Minute, "wait for mirror to pause", func() bool {
-		return env.GetFlowStatus(s.t) == protos.FlowStatus_STATUS_PAUSED
-	})
 
 	const (
 		newMaxParallelWorkers    uint32 = 4
@@ -2640,151 +2712,82 @@ func (s APITestSuite) TestTableLevelResyncRevertsColumnSettings() {
 // resync those batches must not be normalized into the new table, but still be normalized into the
 // other table.
 func (s APITestSuite) TestTableLevelResyncSkipsPendingBatches() {
-	if _, ok := s.source.(*MongoSource); ok {
-		s.t.Skip("test uses a SQL source")
-	}
-	if s.ch.cluster {
-		s.t.Skip("slow materialized view helper is not cluster-aware")
-	}
+	RunTableResyncSkipsPendingBatches(s.ch, s.tableChangesSource())
+}
 
+func (s APITestSuite) TestTableAddRemoveResync() {
+	if mySource, isMysql := s.source.(*MySqlSource); isMysql {
+		cmp, err := mySource.CompareServerVersion(s.t.Context(), mysql_validation.MySQLMinVersionForBinlogRowMetadata)
+		require.NoError(s.t, err)
+		if cmp < 0 {
+			s.t.Skip("column exclusion requires binlog_row_metadata, not supported by this mysql version")
+		}
+	}
+	RunTableAddRemoveResync(s.ch, s.tableChangesSource())
+}
+
+func (s APITestSuite) tableChangesSource() TableChangesSource {
 	ctx := s.t.Context()
-	resyncSource := AttachSchema(s, "table_resync_pending_a")
-	retainedSource := AttachSchema(s, "table_resync_pending_b")
-	resyncDestination := AddSuffix(s, "table_resync_pending_a")
-	retainedDestination := AddSuffix(s, "table_resync_pending_b")
-	for _, table := range []string{resyncSource, retainedSource} {
-		require.NoError(s.t, s.source.Exec(ctx, fmt.Sprintf("CREATE TABLE %s(id int primary key, val text)", table)))
-		require.NoError(s.t, s.source.Exec(ctx, fmt.Sprintf("INSERT INTO %s(id, val) VALUES (1, 'initial')", table)))
+	source := TableChangesSource{ExcludedColumn: "note"}
+	switch src := s.source.(type) {
+	case *MongoSource:
+		database := src.AdminClient().Database(Schema(s))
+		structuredColumns := []*protos.ColumnSetting{
+			{SourceName: "val", DestinationType: "Nullable(String)"},
+			{SourceName: "note", DestinationType: "Nullable(String)"},
+		}
+		source.CreateTable = func(table string) string {
+			require.NoError(s.t, database.CreateCollection(ctx, table))
+			return AttachSchema(s, table)
+		}
+		source.Mapping = func(sourceTableIdentifier string, dstTable string) *protos.TableMapping {
+			return &protos.TableMapping{
+				SourceTableIdentifier:      sourceTableIdentifier,
+				DestinationTableIdentifier: dstTable,
+				StructuredIngestionConfig:  &protos.StructuredIngestionTableConfig{Enabled: true},
+				Columns:                    structuredColumns,
+			}
+		}
+		source.Exclude = func(mapping *protos.TableMapping) *protos.TableMapping {
+			mapping = proto.CloneOf(mapping)
+			mapping.Columns = structuredColumns[:1]
+			return mapping
+		}
+		source.Insert = func(table string, id int, val string) {
+			_, err := database.Collection(table).InsertOne(ctx,
+				bson.D{{Key: "_id", Value: id}, {Key: "val", Value: val}, {Key: "note", Value: "n"}})
+			require.NoError(s.t, err)
+		}
+		source.Delete = func(table string, id int) {
+			res, err := database.Collection(table).DeleteOne(ctx, bson.D{{Key: "_id", Value: id}})
+			require.NoError(s.t, err)
+			require.Equal(s.t, int64(1), res.DeletedCount)
+		}
+	case *PostgresSource, *MySqlSource:
+		source.CreateTable = func(table string) string {
+			require.NoError(s.t, s.source.Exec(ctx,
+				fmt.Sprintf("CREATE TABLE %s(id int primary key, val text, note text)", AttachSchema(s, table))))
+			return AttachSchema(s, table)
+		}
+		source.Mapping = func(sourceTableIdentifier string, dstTable string) *protos.TableMapping {
+			return &protos.TableMapping{SourceTableIdentifier: sourceTableIdentifier, DestinationTableIdentifier: dstTable}
+		}
+		source.Exclude = func(mapping *protos.TableMapping) *protos.TableMapping {
+			mapping = proto.CloneOf(mapping)
+			mapping.Exclude = []string{"note"}
+			return mapping
+		}
+		source.Insert = func(table string, id int, val string) {
+			require.NoError(s.t, s.source.Exec(ctx,
+				fmt.Sprintf("INSERT INTO %s(id, val, note) VALUES (%d, '%s', 'n')", AttachSchema(s, table), id, val)))
+		}
+		source.Delete = func(table string, id int) {
+			require.NoError(s.t, s.source.Exec(ctx, fmt.Sprintf("DELETE FROM %s WHERE id = %d", AttachSchema(s, table), id)))
+		}
+	default:
+		require.Fail(s.t, fmt.Sprintf("unknown source type %T", s.source))
 	}
-
-	connectionGen := FlowConnectionGenerationConfig{
-		FlowJobName: "table_level_resync_pending_" + s.suffix,
-		TableMappings: []*protos.TableMapping{
-			{SourceTableIdentifier: resyncSource, DestinationTableIdentifier: resyncDestination},
-			{SourceTableIdentifier: retainedSource, DestinationTableIdentifier: retainedDestination},
-		},
-		Destination: s.ch.Peer().Name,
-	}
-	flowConfig := connectionGen.GenerateFlowConnectionConfigs(s)
-	flowConfig.DoInitialSnapshot = true
-	// one record per batch, so every insert below is its own batch
-	flowConfig.MaxBatchSize = 1
-	flowConfig.IdleTimeoutSeconds = 1
-
-	response, err := s.CreateCDCFlow(ctx, &protos.CreateCDCFlowRequest{ConnectionConfigs: flowConfig})
-	require.NoError(s.t, err)
-	require.NotNil(s.t, response)
-
-	tc := NewTemporalClient(s.t)
-	env, err := GetPeerflow(ctx, s.catalog, tc, flowConfig.FlowJobName)
-	require.NoError(s.t, err)
-	SetupCDCFlowStatusQuery(s.t, env, flowConfig)
-	EnvWaitFor(s.t, env, 3*time.Minute, "wait for table-resync mirror to enter CDC", func() bool {
-		return env.GetFlowStatus(s.t) == protos.FlowStatus_STATUS_RUNNING
-	})
-	EnvWaitForEqualTablesWithNames(env, s.ch, "initial resynced table", "table_resync_pending_a", resyncDestination, "id,val")
-	EnvWaitForEqualTablesWithNames(env, s.ch, "initial retained table", "table_resync_pending_b", retainedDestination, "id,val")
-
-	ch, err := connclickhouse.Connect(ctx, nil, s.ch.Peer().GetClickhouseConfig())
-	require.NoError(s.t, err)
-	defer ch.Close()
-
-	getBatchIDs := func() (int64, int64) {
-		var syncBatchID, normalizeBatchID pgtype.Int8
-		require.NoError(s.t, s.catalog.QueryRow(ctx,
-			"SELECT sync_batch_id, normalize_batch_id FROM metadata_last_sync_state WHERE job_name = $1",
-			flowConfig.FlowJobName,
-		).Scan(&syncBatchID, &normalizeBatchID))
-		return syncBatchID.Int64, normalizeBatchID.Int64
-	}
-	rawTable := s.ch.connector.GetRawTableName(flowConfig.FlowJobName)
-	countRawRows := func(maxBatchID int64) uint64 {
-		var count uint64
-		require.NoError(s.t, ch.QueryRow(ctx, fmt.Sprintf(
-			"SELECT count() FROM %s WHERE _peerdb_destination_table_name = %s AND _peerdb_batch_id <= %d",
-			clickhouse.QuoteIdentifier(rawTable), clickhouse.QuoteLiteral(resyncDestination), maxBatchID,
-		)).Scan(&count))
-		return count
-	}
-
-	// Block normalize of the resynced table. The first batch is copied into the raw table before
-	// normalize gets stuck on its INSERT, later batches stay in S3 stages.
-	cleanupSlowInsert, err := s.ch.CreateSlowInsertViaMV(resyncDestination, 600)
-	require.NoError(s.t, err)
-	cleanupSlowInsertOnce := sync.OnceFunc(cleanupSlowInsert)
-	defer cleanupSlowInsertOnce()
-
-	require.NoError(s.t, s.source.Exec(ctx, fmt.Sprintf(
-		"INSERT INTO %s(id, val) VALUES (2, 'raw-table')", resyncSource)))
-	EnvWaitFor(s.t, env, 3*time.Minute, "normalize insert into resynced table to be stuck", func() bool {
-		var count uint64
-		err := ch.QueryRow(ctx, fmt.Sprintf(
-			`SELECT count() FROM system.processes WHERE current_database = currentDatabase() AND query ILIKE '%s'`,
-			"INSERT INTO%"+resyncDestination+"%")).Scan(&count)
-		return err == nil && count > 0
-	})
-	rawTableBatchID, _ := getBatchIDs()
-	require.Equal(s.t, uint64(1), countRawRows(rawTableBatchID))
-
-	require.NoError(s.t, s.source.Exec(ctx, fmt.Sprintf(
-		"INSERT INTO %s(id, val) VALUES (3, 's3-stage')", resyncSource)))
-	require.NoError(s.t, s.source.Exec(ctx, fmt.Sprintf(
-		"INSERT INTO %s(id, val) VALUES (2, 'pending')", retainedSource)))
-	EnvWaitFor(s.t, env, 3*time.Minute, "wait for batches synced after normalize got stuck", func() bool {
-		syncBatchID, _ := getBatchIDs()
-		return syncBatchID >= rawTableBatchID+2
-	})
-
-	_, err = s.FlowStateChange(ctx, &protos.FlowStateChangeRequest{
-		FlowJobName:        flowConfig.FlowJobName,
-		RequestedFlowState: protos.FlowStatus_STATUS_PAUSED,
-	})
-	require.NoError(s.t, err)
-	EnvWaitFor(s.t, env, 3*time.Minute, "wait for pause before table resync", func() bool {
-		return env.GetFlowStatus(s.t) == protos.FlowStatus_STATUS_PAUSED
-	})
-	cleanupSlowInsertOnce()
-	syncBatchAtPause, normalizeBatchAtPause := getBatchIDs()
-	require.Less(s.t, normalizeBatchAtPause, syncBatchAtPause, "mirror must be paused with pending batches")
-
-	_, err = s.FlowStateChange(ctx, &protos.FlowStateChangeRequest{
-		FlowJobName:        flowConfig.FlowJobName,
-		RequestedFlowState: protos.FlowStatus_STATUS_RUNNING,
-		FlowConfigUpdate: &protos.FlowConfigUpdate{
-			Update: &protos.FlowConfigUpdate_CdcFlowConfigUpdate{
-				CdcFlowConfigUpdate: &protos.CDCFlowConfigUpdate{
-					ResyncTables: []*protos.TableMapping{proto.CloneOf(flowConfig.TableMappings[0])},
-				},
-			},
-		},
-	})
-	require.NoError(s.t, err)
-	EnvWaitFor(s.t, env, 5*time.Minute, "wait for table-level resync to finish", func() bool {
-		return env.GetFlowStatus(s.t) == protos.FlowStatus_STATUS_RUNNING
-	})
-
-	// Normalize only runs after a new batch is synced, which also normalizes the pending batches.
-	require.NoError(s.t, s.source.Exec(ctx, fmt.Sprintf(
-		"INSERT INTO %s(id, val) VALUES (4, 'after-resync')", resyncSource)))
-	EnvWaitFor(s.t, env, 5*time.Minute, "wait for pending batches to be normalized", func() bool {
-		_, normalizeBatchID := getBatchIDs()
-		return normalizeBatchID > syncBatchAtPause
-	})
-	EnvWaitForEqualTablesWithNames(env, s.ch, "resynced table after resync", "table_resync_pending_a", resyncDestination, "id,val")
-	EnvWaitForEqualTablesWithNames(env, s.ch, "retained table after resync", "table_resync_pending_b", retainedDestination, "id,val")
-
-	// Snapshot rows have _peerdb_version 0, normalized CDC rows have their commit timestamp. Rows 2 and 3
-	// must only come from the resync snapshot, not from the pending batches; row 4 comes from CDC.
-	var pendingRowsNormalized, cdcRowsNormalized uint64
-	require.NoError(s.t, ch.QueryRow(ctx, fmt.Sprintf(
-		"SELECT countIf(_peerdb_version > 0 AND id < 4), countIf(_peerdb_version > 0 AND id = 4) FROM %s FINAL",
-		clickhouse.QuoteIdentifier(resyncDestination))).Scan(&pendingRowsNormalized, &cdcRowsNormalized))
-	require.Zero(s.t, pendingRowsNormalized, "pending batches must not be normalized into the resynced table")
-	require.Equal(s.t, uint64(1), cdcRowsNormalized, "CDC after the resync must be normalized into the resynced table")
-	require.Zero(s.t, countRawRows(rawTableBatchID), "pending raw rows of the resynced table must be removed")
-
-	env.Cancel(ctx)
-	RequireEnvCanceled(s.t, env)
+	return source
 }
 
 func (s APITestSuite) TestResyncSourceTableMissing() {
@@ -3868,24 +3871,56 @@ func (s APITestSuite) TestTableAdditionWithoutInitialLoad() {
 	EnvWaitFor(s.t, env, 3*time.Minute, "wait for pause for add table", func() bool {
 		return env.GetFlowStatus(s.t) == protos.FlowStatus_STATUS_PAUSED
 	})
-	_, err = s.FlowStateChange(s.t.Context(), &protos.FlowStateChangeRequest{
-		FlowJobName:        flowConnConfig.FlowJobName,
-		RequestedFlowState: protos.FlowStatus_STATUS_RUNNING,
-		FlowConfigUpdate: &protos.FlowConfigUpdate{
-			Update: &protos.FlowConfigUpdate_CdcFlowConfigUpdate{
-				CdcFlowConfigUpdate: &protos.CDCFlowConfigUpdate{
-					AdditionalTables: []*protos.TableMapping{
-						{
-							SourceTableIdentifier:      AttachSchema(s, "added"),
-							DestinationTableIdentifier: "added",
-						},
+	addTable := func(mapping *protos.TableMapping) error {
+		mapping.SourceTableIdentifier = AttachSchema(s, "added")
+		mapping.DestinationTableIdentifier = "added"
+		_, err := s.FlowStateChange(s.t.Context(), &protos.FlowStateChangeRequest{
+			FlowJobName:        flowConnConfig.FlowJobName,
+			RequestedFlowState: protos.FlowStatus_STATUS_RUNNING,
+			FlowConfigUpdate: &protos.FlowConfigUpdate{
+				Update: &protos.FlowConfigUpdate_CdcFlowConfigUpdate{
+					CdcFlowConfigUpdate: &protos.CDCFlowConfigUpdate{
+						AdditionalTables:                     []*protos.TableMapping{mapping},
+						SkipInitialSnapshotForTableAdditions: true,
 					},
-					SkipInitialSnapshotForTableAdditions: true,
 				},
 			},
+		})
+		return err
+	}
+	// Invalid table additions are rejected by the API and leave the mirror paused.
+	for _, tc := range []struct {
+		name     string
+		mapping  *protos.TableMapping
+		errorMsg string
+	}{
+		{
+			name:     "column type with an extra column",
+			mapping:  &protos.TableMapping{Columns: []*protos.ColumnSetting{{SourceName: "val", DestinationType: "String, extra String"}}},
+			errorMsg: "column val: invalid column type",
 		},
-	})
-	require.NoError(s.t, err)
+		{
+			name:     "column type with a column option",
+			mapping:  &protos.TableMapping{Columns: []*protos.ColumnSetting{{SourceName: "val", DestinationType: "String DEFAULT(1)"}}},
+			errorMsg: "column val: invalid column type",
+		},
+		{
+			name:     "partition expression closing the clause",
+			mapping:  &protos.TableMapping{PartitionByExpr: "id) SETTINGS index_granularity = 1 --"},
+			errorMsg: "partition_by_expr: invalid expression",
+		},
+		{
+			name:     "sharding key with a string literal",
+			mapping:  &protos.TableMapping{ShardingKey: "rand(), 'policy'"},
+			errorMsg: "sharding_key: invalid expression",
+		},
+	} {
+		err := addTable(tc.mapping)
+		require.Equal(s.t, codes.InvalidArgument, status.Code(err), tc.name)
+		require.ErrorContains(s.t, err, tc.errorMsg, tc.name)
+		require.Equal(s.t, protos.FlowStatus_STATUS_PAUSED, env.GetFlowStatus(s.t), tc.name)
+	}
+	require.NoError(s.t, addTable(&protos.TableMapping{}))
 	EnvWaitFor(s.t, env, 3*time.Minute, "wait for table addition to finish", func() bool {
 		valid, err := s.checkCatalogTableMapping(s.t.Context(), flowConnConfig.FlowJobName, []string{
 			AttachSchema(s, "added"),
@@ -3916,6 +3951,75 @@ func (s APITestSuite) TestTableAdditionWithoutInitialLoad() {
 		require.Fail(s.t, fmt.Sprintf("unknown source type %T", s.source))
 	}
 	EnvWaitForCount(env, s.ch, "test cdc of cdc_only table addition", "added", cols, 1)
+
+	env.Cancel(s.t.Context())
+	RequireEnvCanceled(s.t, env)
+}
+
+func (s APITestSuite) TestTableAdditionOverPayloadLimit() {
+	switch s.source.(type) {
+	case *PostgresSource, *MySqlSource:
+		require.NoError(s.t, s.source.Exec(s.t.Context(),
+			fmt.Sprintf("CREATE TABLE %s(id int primary key, val text)", AttachSchema(s, "payload_limit"))))
+	case *MongoSource:
+		res, err := s.Source().(*MongoSource).AdminClient().
+			Database(Schema(s)).Collection("payload_limit").
+			InsertOne(s.t.Context(), bson.D{bson.E{Key: "id", Value: 1}}, options.InsertOne())
+		require.NoError(s.t, err)
+		require.True(s.t, res.Acknowledged)
+	default:
+		require.Fail(s.t, fmt.Sprintf("unknown source type %T", s.source))
+	}
+
+	connectionGen := FlowConnectionGenerationConfig{
+		FlowJobName:      "added_tables_payload_limit_" + s.suffix,
+		TableNameMapping: map[string]string{AttachSchema(s, "payload_limit"): "payload_limit"},
+		Destination:      s.ch.Peer().Name,
+	}
+	flowConnConfig := connectionGen.GenerateFlowConnectionConfigs(s)
+	response, err := s.CreateCDCFlow(s.t.Context(), &protos.CreateCDCFlowRequest{ConnectionConfigs: flowConnConfig})
+	require.NoError(s.t, err)
+	require.NotNil(s.t, response)
+	tc := NewTemporalClient(s.t)
+	env, err := GetPeerflow(s.t.Context(), s.catalog, tc, flowConnConfig.FlowJobName)
+	require.NoError(s.t, err)
+	SetupCDCFlowStatusQuery(s.t, env, flowConnConfig)
+	EnvWaitFor(s.t, env, 3*time.Minute, "wait for mirror to run", func() bool {
+		return env.GetFlowStatus(s.t) == protos.FlowStatus_STATUS_RUNNING
+	})
+	_, err = s.FlowStateChange(s.t.Context(), &protos.FlowStateChangeRequest{
+		FlowJobName:        flowConnConfig.FlowJobName,
+		RequestedFlowState: protos.FlowStatus_STATUS_PAUSED,
+	})
+	require.NoError(s.t, err)
+	EnvWaitFor(s.t, env, 3*time.Minute, "wait for pause for add table", func() bool {
+		return env.GetFlowStatus(s.t) == protos.FlowStatus_STATUS_PAUSED
+	})
+
+	// enough tables to push the next run's workflow input over Temporal's 2MB payload limit;
+	// the size check runs before the tables are validated, so they don't need to exist in db
+	tablesToAdd := make([]*protos.TableMapping, 0, 20_000)
+	for i := range 20_000 {
+		tablesToAdd = append(tablesToAdd, &protos.TableMapping{
+			SourceTableIdentifier:      AttachSchema(s, fmt.Sprintf("oversized_%05d", i)),
+			DestinationTableIdentifier: fmt.Sprintf("oversized_%05d", i),
+		})
+	}
+	_, err = s.FlowStateChange(s.t.Context(), &protos.FlowStateChangeRequest{
+		FlowJobName:        flowConnConfig.FlowJobName,
+		RequestedFlowState: protos.FlowStatus_STATUS_RUNNING,
+		FlowConfigUpdate: &protos.FlowConfigUpdate{
+			Update: &protos.FlowConfigUpdate_CdcFlowConfigUpdate{
+				CdcFlowConfigUpdate: &protos.CDCFlowConfigUpdate{
+					AdditionalTables:                     tablesToAdd,
+					SkipInitialSnapshotForTableAdditions: true,
+				},
+			},
+		},
+	})
+	require.Equal(s.t, codes.InvalidArgument, status.Code(err))
+	require.ErrorContains(s.t, err, "payload limit exceeded")
+	require.Equal(s.t, protos.FlowStatus_STATUS_PAUSED, env.GetFlowStatus(s.t))
 
 	env.Cancel(s.t.Context())
 	RequireEnvCanceled(s.t, env)
@@ -4288,13 +4392,13 @@ func (s APITestSuite) TestCreateCDCFlowAttachCanceledWorkflow() {
 	// Wait for workflow to be canceled
 	var firstRunID string
 	EnvWaitFor(s.t, env, 30*time.Second, "wait for workflow to be canceled", func() bool {
-		desc, err := tc.DescribeWorkflowExecution(s.t.Context(), response1.WorkflowId, "")
+		desc, err := tc.DescribeWorkflow(s.t.Context(), response1.WorkflowId, "")
 		if err != nil {
 			return false
 		}
-		status := desc.GetWorkflowExecutionInfo().GetStatus()
+		status := desc.RawResponse.GetWorkflowExecutionInfo().GetStatus()
 		if status == enums.WORKFLOW_EXECUTION_STATUS_CANCELED {
-			firstRunID = desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+			firstRunID = desc.RawResponse.GetWorkflowExecutionInfo().GetExecution().GetRunId()
 			return true
 		}
 		return false
@@ -4310,10 +4414,10 @@ func (s APITestSuite) TestCreateCDCFlowAttachCanceledWorkflow() {
 	require.Equal(s.t, response1.WorkflowId, response2.WorkflowId)
 
 	// Verify a new workflow run was created (different run ID, status is RUNNING)
-	desc, err := tc.DescribeWorkflowExecution(s.t.Context(), response2.WorkflowId, "")
+	desc, err := tc.DescribeWorkflow(s.t.Context(), response2.WorkflowId, "")
 	require.NoError(s.t, err)
-	require.Equal(s.t, enums.WORKFLOW_EXECUTION_STATUS_RUNNING, desc.GetWorkflowExecutionInfo().GetStatus())
-	require.NotEqual(s.t, firstRunID, desc.GetWorkflowExecutionInfo().GetExecution().GetRunId(),
+	require.Equal(s.t, enums.WORKFLOW_EXECUTION_STATUS_RUNNING, desc.RawResponse.GetWorkflowExecutionInfo().GetStatus())
+	require.NotEqual(s.t, firstRunID, desc.RawResponse.GetWorkflowExecutionInfo().GetExecution().GetRunId(),
 		"should have created a new workflow run")
 
 	// Clean up
@@ -4383,9 +4487,9 @@ func (s APITestSuite) TestCreateCDCFlowAttachIdempotentAfterContinueAsNew() {
 	require.Equal(s.t, response1.WorkflowId, response2.WorkflowId, "Should return same workflow ID after continue-as-new")
 
 	// Verify workflow is still running
-	desc, err := tc.DescribeWorkflowExecution(s.t.Context(), response2.WorkflowId, "")
+	desc, err := tc.DescribeWorkflow(s.t.Context(), response2.WorkflowId, "")
 	require.NoError(s.t, err)
-	require.Equal(s.t, enums.WORKFLOW_EXECUTION_STATUS_RUNNING, desc.GetWorkflowExecutionInfo().GetStatus())
+	require.Equal(s.t, enums.WORKFLOW_EXECUTION_STATUS_RUNNING, desc.RawResponse.GetWorkflowExecutionInfo().GetStatus())
 
 	// Clean up
 	env.Cancel(s.t.Context())
@@ -4400,16 +4504,27 @@ func (s APITestSuite) TestResetMirrorSequences() {
 
 	srcTable := AttachSchema(s, "seq_src")
 	dstTable := AttachSchema(s, "seq_dst")
+	// mixed-case destination table and columns to exercise identifier quoting in the reset
+	mixedSrcTable := AttachSchema(s, "seq_src_mixed")
+	mixedDstTable := AttachSchema(s, "seq_Dst_MixedCase")
+	quotedMixedDstTable := fmt.Sprintf(`"e2e_test_%s"."seq_Dst_MixedCase"`, s.suffix)
 
-	// Create source table with a serial column and insert rows
+	// Create source tables with a serial column and insert rows
 	require.NoError(s.t, s.source.Exec(s.t.Context(),
 		fmt.Sprintf("CREATE TABLE %s(id SERIAL PRIMARY KEY, val TEXT)", srcTable)))
 	require.NoError(s.t, s.source.Exec(s.t.Context(),
 		fmt.Sprintf("INSERT INTO %s(val) VALUES ('a'),('b'),('c'),('d'),('e')", srcTable)))
+	require.NoError(s.t, s.source.Exec(s.t.Context(),
+		fmt.Sprintf(`CREATE TABLE %s("Id" SERIAL PRIMARY KEY, "Val" TEXT)`, mixedSrcTable)))
+	require.NoError(s.t, s.source.Exec(s.t.Context(),
+		fmt.Sprintf(`INSERT INTO %s("Val") VALUES ('x'),('y'),('z')`, mixedSrcTable)))
 
-	// Create destination table with same structure (serial column)
+	// Create destination tables with same structure (serial column)
 	_, err := s.pg.Conn().Exec(s.t.Context(),
 		fmt.Sprintf("CREATE TABLE %s(id SERIAL PRIMARY KEY, val TEXT)", dstTable))
+	require.NoError(s.t, err)
+	_, err = s.pg.Conn().Exec(s.t.Context(),
+		fmt.Sprintf(`CREATE TABLE %s("Id" SERIAL PRIMARY KEY, "Val" TEXT)`, quotedMixedDstTable))
 	require.NoError(s.t, err)
 
 	// Create PG-to-PG mirror with initial snapshot only
@@ -4421,6 +4536,9 @@ func (s APITestSuite) TestResetMirrorSequences() {
 		TableMappings: []*protos.TableMapping{{
 			SourceTableIdentifier:      srcTable,
 			DestinationTableIdentifier: dstTable,
+		}, {
+			SourceTableIdentifier:      mixedSrcTable,
+			DestinationTableIdentifier: mixedDstTable,
 		}},
 		DoInitialSnapshot:   true,
 		InitialSnapshotOnly: true,
@@ -4445,6 +4563,12 @@ func (s APITestSuite) TestResetMirrorSequences() {
 		"SELECT COUNT(*) FROM "+dstTable).Scan(&rowCount)
 	require.NoError(s.t, err)
 	require.Equal(s.t, int64(5), rowCount)
+
+	var mixedRowCount int64
+	err = s.pg.Conn().QueryRow(s.t.Context(),
+		"SELECT COUNT(*) FROM "+quotedMixedDstTable).Scan(&mixedRowCount)
+	require.NoError(s.t, err)
+	require.Equal(s.t, int64(3), mixedRowCount)
 
 	// Before reset: destination sequence has not been advanced by the snapshot (ids were copied
 	// explicitly), so it is not yet at the max id. pg_sequence_last_value is NULL until the
@@ -4475,6 +4599,21 @@ func (s APITestSuite) TestResetMirrorSequences() {
 		fmt.Sprintf("SELECT nextval(pg_get_serial_sequence('%s', 'id'))", dstTable)).Scan(&nextVal)
 	require.NoError(s.t, err)
 	require.Equal(s.t, int64(6), nextVal)
+
+	// Mixed-case table: sequence should be at 3 (max id), nextval should return 4
+	var mixedSeqValAfter int64
+	err = s.pg.Conn().QueryRow(s.t.Context(),
+		fmt.Sprintf("SELECT pg_sequence_last_value(pg_get_serial_sequence('%s', 'Id'))",
+			quotedMixedDstTable)).Scan(&mixedSeqValAfter)
+	require.NoError(s.t, err)
+	require.Equal(s.t, int64(3), mixedSeqValAfter)
+
+	var mixedNextVal int64
+	err = s.pg.Conn().QueryRow(s.t.Context(),
+		fmt.Sprintf("SELECT nextval(pg_get_serial_sequence('%s', 'Id'))",
+			quotedMixedDstTable)).Scan(&mixedNextVal)
+	require.NoError(s.t, err)
+	require.Equal(s.t, int64(4), mixedNextVal)
 }
 
 func (s APITestSuite) TestResetMirrorSequences_EmptyTable() {

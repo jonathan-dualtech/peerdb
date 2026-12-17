@@ -3,6 +3,7 @@
 package connmetadata
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/PeerDB-io/peerdb/flow/generated/protos"
 	"github.com/PeerDB-io/peerdb/flow/internal"
+	"github.com/PeerDB-io/peerdb/flow/model"
 )
 
 func TestInitializeQueryCDCReplicationState(t *testing.T) {
@@ -51,6 +53,109 @@ func TestInitializeQueryCDCReplicationState(t *testing.T) {
 	require.Equal(t, "next-checkpoint", state.CursorText)
 	require.WithinDuration(t, attemptedAt, state.LastAttemptAt, 0)
 	require.WithinDuration(t, syncedAt, state.LastSyncedAt, 0)
+}
+
+func TestGetQueryCDCPendingBatches(t *testing.T) {
+	ctx := t.Context()
+	pool, err := internal.GetCatalogConnectionPoolFromEnv(ctx)
+	require.NoError(t, err)
+	metadata := NewPostgresMetadataFromCatalog(internal.LoggerFromCtx(ctx), pool)
+
+	flowName := "test_get_query_cdc_pending_batches_" + uuid.NewString()
+	otherFlowName := flowName + "_other"
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM `+queryCDCReplicationStateTableName+` WHERE flow_name = ANY($1)`,
+			[]string{flowName, otherFlowName})
+	})
+
+	for _, state := range []struct {
+		flowName   string
+		table      string
+		synced     int64
+		normalized int64
+	}{
+		{flowName: flowName, table: "never_synced", synced: 0, normalized: 0},
+		{flowName: flowName, table: "caught_up", synced: 7, normalized: 7},
+		{flowName: flowName, table: "one_batch_behind", synced: 8, normalized: 7},
+		{flowName: flowName, table: "several_batches_behind", synced: 12, normalized: 7},
+		{flowName: otherFlowName, table: "other_mirror", synced: 3, normalized: 1},
+	} {
+		now := time.Now()
+		require.NoError(t, metadata.RecordQueryCDCAttempt(ctx, state.flowName, state.table, now))
+		require.NoError(t, metadata.RecordQueryCDCSync(ctx, state.flowName, state.table, "cursor", now, state.synced))
+		require.NoError(t, metadata.RecordQueryCDCNormalize(
+			ctx, state.flowName, state.table, state.normalized, &model.RecordTypeCounts{}, now))
+	}
+
+	pending, err := metadata.GetQueryCDCPendingBatches(ctx, flowName)
+	require.NoError(t, err)
+	require.Equal(t, map[string]QueryCDCPendingBatches{
+		"one_batch_behind":       {StartBatchID: 8, EndBatchID: 8},
+		"several_batches_behind": {StartBatchID: 8, EndBatchID: 12},
+	}, pending)
+}
+
+func TestSkipQueryCDCPendingBatches(t *testing.T) {
+	ctx := t.Context()
+	pool, err := internal.GetCatalogConnectionPoolFromEnv(ctx)
+	require.NoError(t, err)
+	metadata := NewPostgresMetadataFromCatalog(internal.LoggerFromCtx(ctx), pool)
+
+	flowName := "test_skip_query_cdc_pending_batches_" + uuid.NewString()
+	otherFlowName := flowName + "_other"
+	t.Cleanup(func() {
+		for _, table := range []string{queryCDCReplicationStateTableName, queryCDCAvroStageTableName} {
+			_, _ = pool.Exec(ctx, `DELETE FROM `+table+` WHERE flow_name = ANY($1)`, []string{flowName, otherFlowName})
+		}
+	})
+
+	for _, state := range []struct {
+		flowName   string
+		table      string
+		synced     int64
+		normalized int64
+	}{
+		{flowName: flowName, table: "resynced", synced: 12, normalized: 7},
+		{flowName: flowName, table: "retained", synced: 5, normalized: 3},
+		{flowName: otherFlowName, table: "resynced", synced: 4, normalized: 2},
+	} {
+		now := time.Now()
+		require.NoError(t, metadata.RecordQueryCDCAttempt(ctx, state.flowName, state.table, now))
+		require.NoError(t, metadata.RecordQueryCDCSync(ctx, state.flowName, state.table, "cursor", now, state.synced))
+		require.NoError(t, metadata.RecordQueryCDCNormalize(
+			ctx, state.flowName, state.table, state.normalized, &model.RecordTypeCounts{}, now))
+		for batchID := state.normalized + 1; batchID <= state.synced; batchID++ {
+			_, err := pool.Exec(ctx,
+				`INSERT INTO `+queryCDCAvroStageTableName+` (flow_name, source_table_identifier, batch_id, avro_file)
+				VALUES ($1, $2, $3, '[]')`, state.flowName, state.table, batchID)
+			require.NoError(t, err)
+		}
+	}
+
+	require.NoError(t, metadata.SkipQueryCDCPendingBatches(ctx, flowName, []string{"resynced"}))
+
+	pending, err := metadata.GetQueryCDCPendingBatches(ctx, flowName)
+	require.NoError(t, err)
+	require.Equal(t, map[string]QueryCDCPendingBatches{"retained": {StartBatchID: 4, EndBatchID: 5}}, pending)
+	resynced, err := metadata.GetQueryCDCReplicationState(ctx, flowName, "resynced")
+	require.NoError(t, err)
+	require.Equal(t, int64(12), resynced.SyncedBatchID)
+	require.Equal(t, int64(12), resynced.NormalizedBatchID)
+
+	stagedBatches := func(flowName string, table string) []int64 {
+		rows, err := pool.Query(ctx, `SELECT batch_id FROM `+queryCDCAvroStageTableName+`
+			WHERE flow_name = $1 AND source_table_identifier = $2 ORDER BY batch_id`, flowName, table)
+		require.NoError(t, err)
+		batchIDs, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+		require.NoError(t, err)
+		return batchIDs
+	}
+	require.Empty(t, stagedBatches(flowName, "resynced"))
+	require.Equal(t, []int64{4, 5}, stagedBatches(flowName, "retained"))
+	require.Equal(t, []int64{3, 4}, stagedBatches(otherFlowName, "resynced"), "other mirrors must be untouched")
+	otherPending, err := metadata.GetQueryCDCPendingBatches(ctx, otherFlowName)
+	require.NoError(t, err)
+	require.Equal(t, map[string]QueryCDCPendingBatches{"resynced": {StartBatchID: 3, EndBatchID: 4}}, otherPending)
 }
 
 func TestOffloadRestoreSensitivePartitionRanges(t *testing.T) {
@@ -145,4 +250,62 @@ func TestOffloadRestoreSensitivePartitionRanges(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFinishBatchSavesSchemaChangesWithCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	pool, err := internal.GetCatalogConnectionPoolFromEnv(ctx)
+	require.NoError(t, err)
+	metadata := NewPostgresMetadataFromCatalog(internal.LoggerFromCtx(ctx), pool)
+
+	flowName := "test_finish_batch_schema_" + uuid.NewString()
+	tableName := "public.target"
+	initialSchema, err := proto.Marshal(&protos.TableSchema{
+		TableIdentifier: tableName,
+		Columns:         []*protos.FieldDescription{{Name: "id", Type: "int32"}},
+	})
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, "INSERT INTO table_schema_mapping(flow_name, table_name, table_schema) VALUES ($1, $2, $3)",
+		flowName, tableName, initialSchema)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cleanupCtx := context.WithoutCancel(ctx)
+		_, _ = pool.Exec(cleanupCtx, "DELETE FROM table_schema_mapping WHERE flow_name = $1", flowName)
+		_, _ = pool.Exec(cleanupCtx, `DELETE FROM `+lastSyncStateTableName+` WHERE job_name = $1`, flowName)
+	})
+	deltas := []*protos.TableSchemaDelta{{
+		DstTableName: tableName,
+		AddedColumns: []*protos.FieldDescription{{Name: "added", Type: "int32"}},
+	}}
+
+	require.NoError(t, metadata.FinishBatch(ctx, flowName, 1, model.CdcCheckpoint{ID: 10, Text: "first"}, nil))
+	schema, err := internal.LoadTableSchemaFromCatalog(ctx, pool, flowName, tableName)
+	require.NoError(t, err)
+	require.Len(t, schema.Columns, 1, "a batch without schema changes must not change the catalog schema")
+
+	require.NoError(t, metadata.FinishBatch(ctx, flowName, 2, model.CdcCheckpoint{ID: 20, Text: "second"}, deltas))
+	batchID, err := metadata.GetLastSyncBatchID(ctx, flowName)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), batchID)
+	offset, err := metadata.GetLastOffset(ctx, flowName)
+	require.NoError(t, err)
+	require.Equal(t, int64(20), offset.ID)
+	require.Equal(t, "second", offset.Text)
+	schema, err = internal.LoadTableSchemaFromCatalog(ctx, pool, flowName, tableName)
+	require.NoError(t, err)
+	require.Len(t, schema.Columns, 2)
+	require.Equal(t, "added", schema.Columns[1].Name)
+
+	require.NoError(t, metadata.FinishBatch(ctx, flowName, 2, model.CdcCheckpoint{ID: 20, Text: "second"}, deltas))
+	schema, err = internal.LoadTableSchemaFromCatalog(ctx, pool, flowName, tableName)
+	require.NoError(t, err)
+	require.Len(t, schema.Columns, 2, "a retried batch added the column twice")
+
+	// An unreadable stored schema makes the schema write fail.
+	_, err = pool.Exec(ctx, "UPDATE table_schema_mapping SET table_schema = $1 WHERE flow_name = $2", []byte{0xff}, flowName)
+	require.NoError(t, err)
+	require.Error(t, metadata.FinishBatch(ctx, flowName, 3, model.CdcCheckpoint{ID: 30, Text: "third"}, deltas))
+	batchID, err = metadata.GetLastSyncBatchID(ctx, flowName)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), batchID)
 }

@@ -327,6 +327,8 @@ func createBigQueryAllTypesCdcSourceTable(
 		array_interval ARRAY<INTERVAL>,
 		array_range ARRAY<RANGE<DATE>>,
 		array_record ARRAY<STRUCT<item_name STRING, item_count INT64>>,
+		numeric_param_col NUMERIC(10, 2),
+		bignumeric_param_col BIGNUMERIC(40, 20),
 		PRIMARY KEY(id) NOT ENFORCED
 	)`, quoteBigQueryTableFQN(fqn)))
 	require.NoError(t, err, "should create all-types BigQuery CDC source table %s", tableName)
@@ -369,18 +371,21 @@ func bqCdcFlowConnectionConfig(
 	flowConnConfig := connectionGen.GenerateFlowConnectionConfigs(s)
 	flowConnConfig.DoInitialSnapshot = true
 	flowConnConfig.InitialSnapshotOnly = false
-	flowConnConfig.SnapshotStagingPath = bigQueryTestStagingPath(s, srcTable)
+	configureBigQueryCdcFlow(flowConnConfig, params.replicationMethod)
+	return flowConnConfig
+}
+
+func configureBigQueryCdcFlow(flowConnConfig *protos.FlowConnectionConfigs, replicationMethod protos.BigQueryReplicationMethod) {
+	flowConnConfig.SnapshotStagingPath = fmt.Sprintf("%s/%s", stagingTestBucket, flowConnConfig.FlowJobName)
 	flowConnConfig.SourceConnectorConfig = &protos.FlowConnectionConfigs_BigqueryCdcConfig{
 		BigqueryCdcConfig: &protos.BigqueryCdcConfig{
-			ReplicationMethod: params.replicationMethod,
+			ReplicationMethod: replicationMethod,
 		},
 	}
 	flowConnConfig.IdleTimeoutSeconds = 5
 	flowConnConfig.Env = map[string]string{
 		"PEERDB_QUERY_CDC_SAFETY_LAG_SECONDS": "5",
 	}
-
-	return flowConnConfig
 }
 
 func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Snapshot_To_CDC_Handoff() {
@@ -404,7 +409,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Snapshot_To_CDC_Handoff() {
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
 
 	// inserted strictly after T - must arrive via CDC polling, not the snapshot.
 	bqInsertRows(ctx, t, source, tableFQN, []bqCdcRow{{ID: 3, Val: "post-snapshot-1"}})
@@ -444,7 +449,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Appends_Insert_Only() {
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
 
 	// first CDC wave.
 	bqInsertRows(ctx, t, source, tableFQN, []bqCdcRow{{ID: 2, Val: "wave-1-a"}, {ID: 3, Val: "wave-1-b"}})
@@ -531,7 +536,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Query_Mode() {
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
 
 	// inserted strictly after the snapshot's watermark bound - must arrive via the
 	// watermark-column CDC poll, not the snapshot.
@@ -599,7 +604,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Query_Mode_Multi_File_Batch()
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
 
 	// Use one explicit watermark for every row to emulate a daily ingestion job
 	// that makes a large batch visible at a single watermark timestamp.
@@ -731,7 +736,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Ingestion_Methods() {
 	}
 
 	for _, pipe := range pipes {
-		e2e.EnvWaitForEqualTablesWithNames(pipe.env, s,
+		e2e.EnvWaitForEqualTablesWithNamesStaticSource(pipe.env, s,
 			pipe.name+" initial snapshot landed", srcTable, pipe.dstTable, "id,val")
 	}
 
@@ -843,7 +848,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Query_Missing_Watermark_Colum
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
 
 	// Ensure at least one Query CDC poll has succeeded, so the connector has
 	// initialized its per-table source-column cache before the watermark disappears.
@@ -935,7 +940,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Source_Column_Dropped_Mid_CDC
 			env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 			e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
 
-			e2e.EnvWaitForEqualTablesWithNames(env, s, "initial snapshot landed", srcTable, dstTable, "id,val,required_note")
+			e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "initial snapshot landed", srcTable, dstTable, "id,val,required_note")
 
 			require.NoError(t, source.Exec(ctx, fmt.Sprintf("ALTER TABLE %s DROP COLUMN %s",
 				quoteBigQueryTableFQN(tableFQN), scenario.dropColumn)),
@@ -1041,7 +1046,9 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_All_Types() {
 		[JSON '{"x":1}', JSON '[true]'],
 		[INTERVAL 2 DAY],
 		[RANGE<DATE> '[2024-01-01, 2024-02-01)'],
-		[STRUCT('item', 9)]
+		[STRUCT('item', 9)],
+		NUMERIC '12345678.91',
+		BIGNUMERIC '12345678901234567890.12345678901234567891'
 	)`, quoteBigQueryTableFQN(tableFQN)))
 	require.NoError(t, err, "should insert all-types CDC row")
 
@@ -1055,7 +1062,8 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_All_Types() {
 	})
 
 	rows, err := s.GetRows(dstTable,
-		"bignumeric_col,interval_col,range_date_col,record_col,array_bytes,array_time,array_json,array_record")
+		"bignumeric_col,interval_col,range_date_col,record_col,array_bytes,array_time,array_json,array_record,"+
+			"numeric_col,numeric_param_col,bignumeric_param_col")
 	require.NoError(t, err)
 	require.Len(t, rows.Records, 1)
 	row := rows.Records[0]
@@ -1076,6 +1084,13 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_All_Types() {
 	require.True(t, ok)
 	require.Len(t, arrayRecord, 1)
 	require.Equal(t, `{"item_name":"item","item_count":9}`, arrayRecord[0]) //nolint:testifylint // exact match: JSONEq ignores key order
+	// the staged Avro decimal must carry each column's precision/scale, or ClickHouse rejects the insert
+	// into the narrower Decimal(P, S) destination column
+	for i, expected := range []string{"123.456789123", "12345678.91", "12345678901234567890.12345678901234567891"} {
+		num, ok := row[8+i].Value().(decimal.Decimal)
+		require.True(t, ok, "numeric column %d should land as decimal.Decimal, got %T", 8+i, row[8+i].Value())
+		require.Equal(t, expected, num.String())
+	}
 
 	env.Cancel(ctx)
 	e2e.RequireEnvCanceled(t, env)
@@ -1189,7 +1204,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Changes_Insert_Update_Delete(
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
 
 	// insert.
 	bqInsertRows(ctx, t, source, tableFQN, []bqCdcRow{{ID: 4, Val: "inserted"}})
@@ -1326,7 +1341,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Restart_Mid_Window_Resume() {
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
 
 	// batch A: synced and checkpointed before the pause.
 	bqInsertRows(ctx, t, source, tableFQN, []bqCdcRow{{ID: 2, Val: "batch-a"}})
@@ -1423,8 +1438,8 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Isolated_Table_Failure_Does_N
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "failed table initial snapshot landed", failedSrc, failedDst, "id,val")
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "healthy table initial snapshot landed", healthySrc, healthyDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "failed table initial snapshot landed", failedSrc, failedDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "healthy table initial snapshot landed", healthySrc, healthyDst, "id,val")
 
 	pool, err := e2e.CatalogTestAccessPool()
 	require.NoError(t, err)
@@ -1445,7 +1460,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Isolated_Table_Failure_Does_N
 
 	// healthy sibling keeps advancing while the failed table just retries.
 	bqInsertRows(ctx, t, source, healthyFQN, []bqCdcRow{{ID: 2, Val: "healthy-after-sibling-failure"}})
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "healthy row synced despite failed sibling", healthySrc, healthyDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "healthy row synced despite failed sibling", healthySrc, healthyDst, "id,val")
 
 	require.Equal(t, protos.FlowStatus_STATUS_RUNNING, env.GetFlowStatus(t))
 
@@ -1503,8 +1518,8 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Isolated_Table_Backpressure_D
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "stuck table initial snapshot landed", stuckSrc, stuckDst, "id,val")
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "healthy table initial snapshot landed", healthySrc, healthyDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "stuck table initial snapshot landed", stuckSrc, stuckDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "healthy table initial snapshot landed", healthySrc, healthyDst, "id,val")
 
 	ch, err := connclickhouse.Connect(ctx, nil, s.Peer().GetClickhouseConfig())
 	require.NoError(t, err)
@@ -1546,9 +1561,9 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Isolated_Table_Backpressure_D
 
 	// healthy sibling is unaffected by the stuck table's backpressure.
 	bqInsertRows(ctx, t, source, healthyFQN, []bqCdcRow{{ID: 2, Val: "healthy-wave-1"}})
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "healthy row synced despite stuck sibling", healthySrc, healthyDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "healthy row synced despite stuck sibling", healthySrc, healthyDst, "id,val")
 	bqInsertRows(ctx, t, source, healthyFQN, []bqCdcRow{{ID: 3, Val: "healthy-wave-2"}})
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "second healthy row synced despite stuck sibling", healthySrc, healthyDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "second healthy row synced despite stuck sibling", healthySrc, healthyDst, "id,val")
 
 	require.Equal(t, protos.FlowStatus_STATUS_RUNNING, env.GetFlowStatus(t))
 
@@ -1599,14 +1614,14 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Isolated_Table_Removal_Mid_CD
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "retained table initial snapshot landed", retainedSrc, retainedDst, "id,val")
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "removed table initial snapshot landed", removedSrc, removedDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "retained table initial snapshot landed", retainedSrc, retainedDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "removed table initial snapshot landed", removedSrc, removedDst, "id,val")
 
 	// cdc for a while: both tables get a wave of changes before the removal.
 	bqInsertRows(ctx, t, source, retainedFQN, []bqCdcRow{{ID: 2, Val: "retained-cdc-1"}})
 	bqInsertRows(ctx, t, source, removedFQN, []bqCdcRow{{ID: 2, Val: "removed-cdc-1"}})
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "retained table CDC wave landed", retainedSrc, retainedDst, "id,val")
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "removed table CDC wave landed", removedSrc, removedDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "retained table CDC wave landed", retainedSrc, retainedDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "removed table CDC wave landed", removedSrc, removedDst, "id,val")
 
 	apiClient, err := e2e.NewApiClient()
 	require.NoError(t, err)
@@ -1650,7 +1665,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Isolated_Table_Removal_Mid_CD
 
 	// retained table keeps replicating after the removal.
 	bqInsertRows(ctx, t, source, retainedFQN, []bqCdcRow{{ID: 3, Val: "retained-cdc-2"}})
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "retained table CDC continues after removal", retainedSrc, retainedDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "retained table CDC continues after removal", retainedSrc, retainedDst, "id,val")
 
 	// removed table's source keeps changing, but the mirror must no longer pick it up.
 	bqInsertRows(ctx, t, source, removedFQN, []bqCdcRow{{ID: 3, Val: "removed-after-removal"}})
@@ -1711,7 +1726,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Table_Addition_Mid_CDC() {
 	tc := e2e.NewTemporalClient(t)
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "existing table initial snapshot landed", existingSrc, existingDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "existing table initial snapshot landed", existingSrc, existingDst, "id,val")
 
 	pool, err := e2e.CatalogTestAccessPool()
 	require.NoError(t, err)
@@ -1731,14 +1746,14 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Table_Addition_Mid_CDC() {
 		return env.GetFlowStatus(t) == protos.FlowStatus_STATUS_RUNNING
 	})
 
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "added table initial snapshot landed", addedSrc, addedDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "added table initial snapshot landed", addedSrc, addedDst, "id,val")
 	checkpointAfterAddition := readBigQueryTableCursor(t, pool, flowConnConfig.FlowJobName, addedSourceID)
 	require.False(t, checkpointAfterAddition.IsZero())
 
 	bqInsertRows(ctx, t, source, addedFQN, []bqCdcRow{{ID: 2, Val: "added-cdc-1"}})
 	bqInsertRows(ctx, t, source, existingFQN, []bqCdcRow{{ID: 2, Val: "existing-cdc-1"}})
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "added table CDC wave landed", addedSrc, addedDst, "id,val")
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "existing table CDC continues after addition", existingSrc, existingDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "added table CDC wave landed", addedSrc, addedDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "existing table CDC continues after addition", existingSrc, existingDst, "id,val")
 	require.True(t, readBigQueryTableCursor(t, pool, flowConnConfig.FlowJobName, addedSourceID).After(checkpointAfterAddition))
 	require.Equal(t, protos.FlowStatus_STATUS_RUNNING, env.GetFlowStatus(t))
 
@@ -1771,7 +1786,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Table_Addition_Skip_Initial_S
 	tc := e2e.NewTemporalClient(t)
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "existing table initial snapshot landed", existingSrc, existingDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "existing table initial snapshot landed", existingSrc, existingDst, "id,val")
 
 	pool, err := e2e.CatalogTestAccessPool()
 	require.NoError(t, err)
@@ -1796,12 +1811,57 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Table_Addition_Skip_Initial_S
 
 	bqInsertRows(ctx, t, source, addedFQN, []bqCdcRow{{ID: 1, Val: "added-cdc-1"}})
 	bqInsertRows(ctx, t, source, existingFQN, []bqCdcRow{{ID: 2, Val: "existing-cdc-1"}})
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "added table CDC wave landed", addedSrc, addedDst, "id,val")
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "existing table CDC continues after addition", existingSrc, existingDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "added table CDC wave landed", addedSrc, addedDst, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "existing table CDC continues after addition", existingSrc, existingDst, "id,val")
 	require.Equal(t, protos.FlowStatus_STATUS_RUNNING, env.GetFlowStatus(t))
 
 	env.Cancel(ctx)
 	e2e.RequireEnvCanceled(t, env)
+}
+
+func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Table_Add_Remove_Resync() {
+	e2e.RunTableAddRemoveResync(s.GenericSuite.(e2e.ClickHouseSuite), s.tableChangesSource())
+}
+
+func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Table_Resync_Skips_Pending_Batches() {
+	e2e.RunTableResyncSkipsPendingBatches(s.GenericSuite.(e2e.ClickHouseSuite), s.tableChangesSource())
+}
+
+func (s BigQueryClickhouseSuite) tableChangesSource() e2e.TableChangesSource {
+	t := s.T()
+	source := s.Source().(*bigQuerySource)
+	changes := protos.BigqueryCdcEventsFunction_BIGQUERY_CDC_EVENTS_FUNCTION_CHANGES
+	tableFQN := func(table string) string {
+		return fmt.Sprintf("%s.%s.%s", source.config.ProjectId, source.config.DatasetId, e2e.AddSuffix(s, table))
+	}
+	return e2e.TableChangesSource{
+		CreateTable: func(table string) string {
+			createBigQueryCdcSourceTable(t.Context(), t, source, e2e.AddSuffix(s, table), true)
+			return fmt.Sprintf("%s.%s", source.config.DatasetId, e2e.AddSuffix(s, table))
+		},
+		Mapping: func(sourceTableIdentifier string, dstTable string) *protos.TableMapping {
+			return &protos.TableMapping{
+				SourceTableIdentifier:      sourceTableIdentifier,
+				DestinationTableIdentifier: dstTable,
+				BigqueryCdcEventsFunction:  changes,
+			}
+		},
+		Exclude: func(mapping *protos.TableMapping) *protos.TableMapping {
+			mapping = proto.CloneOf(mapping)
+			mapping.Exclude = []string{"updated_at"}
+			return mapping
+		},
+		Configure: func(flowConnConfig *protos.FlowConnectionConfigs) {
+			configureBigQueryCdcFlow(flowConnConfig, protos.BigQueryReplicationMethod_BIGQUERY_REPLICATION_METHOD_EVENTS)
+		},
+		Insert: func(table string, id int, val string) {
+			bqInsertRows(t.Context(), t, source, tableFQN(table), []bqCdcRow{{ID: int64(id), Val: val}})
+		},
+		Delete: func(table string, id int) {
+			bqDeleteRow(t.Context(), t, source, tableFQN(table), int64(id))
+		},
+		ExcludedColumn: "updated_at",
+	}
 }
 
 // Test_BigQuery_CDC_Replication_State_Handler checks that the
@@ -1829,7 +1889,7 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Replication_State_Handler() {
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 	e2e.SetupCDCFlowStatusQuery(t, env, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(env, s, "initial snapshot landed", srcTable, dstTable, "id,val")
 
 	bqInsertRows(ctx, t, source, tableFQN, []bqCdcRow{{ID: 2, Val: "wave-1"}})
 	e2e.EnvWaitFor(t, env, 4*time.Minute, "CDC wave picked up", func() bool {
@@ -1869,6 +1929,47 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Replication_State_Handler() {
 
 	env.Cancel(ctx)
 	e2e.RequireEnvCanceled(t, env)
+}
+
+func (s BigQueryClickhouseSuite) pauseDrainSource() e2e.PauseDrainSource {
+	t := s.T()
+	source := s.Source().(*bigQuerySource)
+	insert := func(srcTable string, id int) {
+		tableFQN := fmt.Sprintf("%s.%s.%s", source.config.ProjectId, source.config.DatasetId, srcTable)
+		bqInsertRows(t.Context(), t, source, tableFQN, []bqCdcRow{{ID: int64(id), Val: "val"}})
+	}
+	return e2e.PauseDrainSource{
+		Setup: func(srcTable string, dstTable string) *protos.FlowConnectionConfigs {
+			createBigQueryCdcSourceTable(t.Context(), t, source, srcTable, false)
+			insert(srcTable, 1)
+			return bqCdcFlowConnectionConfig(s, srcTable, dstTable, bqCdcFlowParams{
+				eventsFunction:    protos.BigqueryCdcEventsFunction_BIGQUERY_CDC_EVENTS_FUNCTION_APPENDS,
+				replicationMethod: protos.BigQueryReplicationMethod_BIGQUERY_REPLICATION_METHOD_EVENTS,
+			})
+		},
+		Insert: insert,
+		Cols:   "id,val",
+	}
+}
+
+func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Pause_Drain_From_Running() {
+	e2e.RunPauseDrainFromRunning(s.GenericSuite.(e2e.ClickHouseSuite), s.pauseDrainSource())
+}
+
+func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Pause_Drain_From_Paused() {
+	e2e.RunPauseDrainFromPaused(s.GenericSuite.(e2e.ClickHouseSuite), s.pauseDrainSource())
+}
+
+func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Pause_Drain_Interrupted_By_Pause() {
+	e2e.RunPauseDrainInterruptedByPause(s.GenericSuite.(e2e.ClickHouseSuite), s.pauseDrainSource())
+}
+
+func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Pause_Drain_Repeated() {
+	e2e.RunPauseDrainRepeated(s.GenericSuite.(e2e.ClickHouseSuite), s.pauseDrainSource())
+}
+
+func (s BigQueryClickhouseSuite) Test_BigQuery_CDC_Pause_Drain_Retries_Failed_Normalize() {
+	e2e.RunPauseDrainRetriesFailedNormalize(s.GenericSuite.(e2e.ClickHouseSuite), s.pauseDrainSource())
 }
 
 func readBigQueryTableCursor(t *testing.T, pool *pgxpool.Pool, flowJobName string, sourceTableIdentifier string) time.Time {

@@ -23,6 +23,7 @@ import (
 	"github.com/PeerDB-io/peerdb/flow/e2eshared"
 	"github.com/PeerDB-io/peerdb/flow/generated/protos"
 	"github.com/PeerDB-io/peerdb/flow/model"
+	bqvalidate "github.com/PeerDB-io/peerdb/flow/pkg/bigquery"
 	"github.com/PeerDB-io/peerdb/flow/pkg/common"
 	"github.com/PeerDB-io/peerdb/flow/shared/types"
 )
@@ -492,6 +493,169 @@ func (s BigQueryClickhouseSuite) Test_BigQuery_Source_ValidateMirrorSource_Succe
 	require.NoError(t, err, "should succeed with valid configuration")
 }
 
+// Test_BigQuery_Source_Validation_Multiple_Tables validates tables with
+// different schemas across two datasets in one mirror, covering the
+// per-dataset INFORMATION_SCHEMA lookup and the batched data-access dry-run.
+func (s BigQueryClickhouseSuite) Test_BigQuery_Source_Validation_Multiple_Tables() {
+	t := s.T()
+	ctx := t.Context()
+
+	source := s.Source().(*bigQuerySource)
+	bqConn := source.conn
+	mainDataset := source.client.DatasetInProject(source.config.ProjectId, source.config.DatasetId)
+
+	mainDatasetMeta, err := mainDataset.Metadata(ctx)
+	require.NoError(t, err)
+	otherDatasetID := e2e.AddSuffix(s, "validation_ds")
+	otherDataset := source.client.DatasetInProject(source.config.ProjectId, otherDatasetID)
+	require.NoError(t, otherDataset.Create(ctx, &bigquery.DatasetMetadata{Location: mainDatasetMeta.Location}))
+	t.Cleanup(func() {
+		if err := otherDataset.DeleteWithContents(context.Background()); err != nil {
+			t.Logf("Warning: failed to delete test dataset %s: %v", otherDatasetID, err)
+		}
+	})
+
+	createTable := func(dataset *bigquery.Dataset, name string, md *bigquery.TableMetadata) string {
+		table := dataset.Table(e2e.AddSuffix(s, name))
+		require.NoError(t, table.Create(ctx, md), "should create table %s", table.TableID)
+		t.Cleanup(func() {
+			if err := table.Delete(context.Background()); err != nil {
+				t.Logf("Warning: failed to delete test table %s: %v", table.TableID, err)
+			}
+		})
+		return table.DatasetID + "." + table.TableID
+	}
+
+	simpleTable := createTable(mainDataset, "validation_simple", &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "id", Type: bigquery.IntegerFieldType, Required: true},
+			{Name: "name", Type: bigquery.StringFieldType},
+		},
+	})
+	compositePKTable := createTable(mainDataset, "validation_composite_pk", &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "v", Type: bigquery.StringFieldType},
+			{Name: "id2", Type: bigquery.IntegerFieldType},
+			{Name: "id1", Type: bigquery.IntegerFieldType},
+		},
+		TableConstraints: &bigquery.TableConstraints{PrimaryKey: &bigquery.PrimaryKey{Columns: []string{"id1", "id2"}}},
+	})
+	// Ingestion-time partitioning adds the hidden _PARTITIONTIME pseudo column.
+	partitionedTable := createTable(mainDataset, "validation_partitioned", &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "a", Type: bigquery.StringFieldType, MaxLength: 10},
+			{Name: "b", Type: bigquery.NumericFieldType, Precision: 10, Scale: 2},
+			{Name: "c", Type: bigquery.IntegerFieldType, Required: true},
+			{Name: "items", Type: bigquery.RecordFieldType, Repeated: true, Schema: bigquery.Schema{
+				{Name: "x", Type: bigquery.IntegerFieldType},
+			}},
+		},
+		TimePartitioning: &bigquery.TimePartitioning{Type: bigquery.DayPartitioningType},
+		Clustering:       &bigquery.Clustering{Fields: []string{"c", "a"}},
+	})
+	otherDatasetTable := createTable(otherDataset, "validation_other", &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "ts", Type: bigquery.TimestampFieldType},
+			{Name: "payload", Type: bigquery.JSONFieldType},
+		},
+	})
+
+	resolve := func(identifier string) bqvalidate.DatasetTable {
+		dt, err := bqvalidate.ResolveDatasetTable(identifier, source.config.DatasetId)
+		require.NoError(t, err)
+		return dt
+	}
+
+	t.Run("GetTables reads columns, keys and types", func(t *testing.T) {
+		tables, err := bqvalidate.GetTables(ctx, source.client, source.config.ProjectId, []bqvalidate.DatasetTable{
+			resolve(simpleTable), resolve(compositePKTable), resolve(partitionedTable), resolve(otherDatasetTable),
+		})
+		require.NoError(t, err)
+		require.Len(t, tables, 4)
+
+		simple := tables[resolve(simpleTable)]
+		require.Equal(t, []string{"id", "name"}, simple.ColumnNames)
+		require.False(t, simple.HasPrimaryKey())
+		require.Equal(t, bqvalidate.ColumnInfo{
+			Type: bigquery.IntegerFieldType, DataType: "INT64", IsNullable: false,
+		}, simple.Columns["id"])
+
+		compositePK := tables[resolve(compositePKTable)]
+		require.Equal(t, []string{"v", "id2", "id1"}, compositePK.ColumnNames)
+		require.Equal(t, []string{"id1", "id2"}, compositePK.PrimaryKey, "primary key must keep constraint order")
+		require.True(t, compositePK.Columns["id1"].IsPK)
+		require.False(t, compositePK.Columns["v"].IsPK)
+
+		partitioned := tables[resolve(partitionedTable)]
+		require.Equal(t, []string{"a", "b", "c", "items"}, partitioned.ColumnNames, "pseudo columns must be excluded")
+		require.Equal(t, []string{"c", "a"}, partitioned.ClusteringKeys, "clustering keys must keep clustering order")
+		require.Equal(t, "STRING(10)", partitioned.Columns["a"].DataType)
+		require.Equal(t, "NUMERIC(10, 2)", partitioned.Columns["b"].DataType)
+		require.Equal(t, bqvalidate.ColumnInfo{
+			Type: bigquery.RecordFieldType, DataType: "ARRAY<STRUCT<x INT64>>", IsRepeated: true,
+		}, partitioned.Columns["items"])
+
+		other := tables[resolve(otherDatasetTable)]
+		require.Equal(t, []string{"ts", "payload"}, other.ColumnNames)
+		require.Equal(t, bigquery.TimestampFieldType, other.Columns["ts"].Type)
+	})
+
+	newFlowConfig := func(mappings ...*protos.TableMapping) *protos.FlowConnectionConfigsCore {
+		return &protos.FlowConnectionConfigsCore{
+			InitialSnapshotOnly: true,
+			DoInitialSnapshot:   true,
+			TableMappings:       mappings,
+			SnapshotStagingPath: bigQueryTestStagingPath(s, "test"),
+		}
+	}
+	// The default engine (ReplacingMergeTree) needs a sort key, which keyless test tables lack.
+	mapping := func(source string) *protos.TableMapping {
+		return &protos.TableMapping{
+			SourceTableIdentifier:      source,
+			DestinationTableIdentifier: strings.ReplaceAll(source, ".", "_"),
+			Engine:                     protos.TableEngine_CH_ENGINE_MERGE_TREE,
+		}
+	}
+
+	t.Run("accepts tables with different schemas across datasets", func(t *testing.T) {
+		compositePKMapping := mapping(compositePKTable)
+		compositePKMapping.Engine = protos.TableEngine_CH_ENGINE_REPLACING_MERGE_TREE
+		err := bqConn.ValidateMirrorSource(ctx, newFlowConfig(
+			mapping(source.config.DatasetId+".trips_1k"),
+			mapping(simpleTable),
+			compositePKMapping,
+			mapping(partitionedTable),
+			mapping(otherDatasetTable),
+		))
+		require.NoError(t, err)
+	})
+
+	t.Run("rejects excluding every real column of a partitioned table", func(t *testing.T) {
+		partitionedMapping := mapping(partitionedTable)
+		partitionedMapping.Exclude = []string{"a", "b", "c", "items"}
+		err := bqConn.ValidateMirrorSource(ctx, newFlowConfig(mapping(simpleTable), partitionedMapping))
+		require.ErrorContains(t, err, "all columns are excluded")
+	})
+
+	t.Run("reports every missing table and dataset", func(t *testing.T) {
+		missingDataset := e2e.AddSuffix(s, "missing_ds")
+		err := bqConn.ValidateMirrorSource(ctx, newFlowConfig(
+			mapping(simpleTable),
+			mapping(source.config.DatasetId+".missing_b"),
+			mapping(otherDatasetTable),
+			mapping(missingDataset+".t"),
+			mapping(source.config.DatasetId+".missing_a"),
+		))
+		missing, ok := errors.AsType[*common.SourceTablesMissingError](err)
+		require.True(t, ok, "expected SourceTablesMissingError, got %T: %v", err, err)
+		require.ElementsMatch(t, []common.QualifiedTable{
+			{Namespace: source.config.DatasetId, Table: "missing_a"},
+			{Namespace: source.config.DatasetId, Table: "missing_b"},
+			{Namespace: missingDataset, Table: "t"},
+		}, missing.Tables)
+	})
+}
+
 func (s BigQueryClickhouseSuite) Test_BigQuery_Source_Get_Columns() {
 	t := s.T()
 	ctx := t.Context()
@@ -602,7 +766,7 @@ func (s BigQueryClickhouseSuite) Test_Trips_Flow() {
 	tc := e2e.NewTemporalClient(t)
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(
 		env,
 		s,
 		"initial load to match",
@@ -676,7 +840,7 @@ func (s BigQueryClickhouseSuite) Test_Trips_Flow_Small_Partitions() {
 	tc := e2e.NewTemporalClient(t)
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 
-	e2e.EnvWaitForEqualTablesWithNames(
+	e2e.EnvWaitForEqualTablesWithNamesStaticSource(
 		env,
 		s,
 		"initial load to match",
@@ -898,6 +1062,7 @@ func (s BigQueryClickhouseSuite) Test_Types() {
 	tc := e2e.NewTemporalClient(t)
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 
+	// Streaming inserts can take seconds to become visible to queries, so keep re-reading the source.
 	e2e.EnvWaitForEqualTablesWithNames(env, s, "all types replicated", srcTable, dstTable, "id")
 
 	t.Log("Verifying data in ClickHouse")
@@ -934,6 +1099,89 @@ func (s BigQueryClickhouseSuite) Test_Types() {
 		t.Logf("Array columns: str=%v, int=%v, bool=%v",
 			firstRow[1].Value(), firstRow[2].Value(), firstRow[3].Value())
 	}
+
+	env.Cancel(ctx)
+}
+
+func (s BigQueryClickhouseSuite) Test_Out_Of_Range_Dates() {
+	t := s.T()
+	ctx := t.Context()
+
+	source := s.Source().(*bigQuerySource)
+	srcTable := e2e.AddSuffix(s, "test_date_range")
+	dstTable := srcTable + "_dst"
+
+	table := source.client.DatasetInProject(source.config.ProjectId, source.config.DatasetId).Table(srcTable)
+	require.NoError(t, table.Create(ctx, &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "id", Type: bigquery.IntegerFieldType, Required: true},
+			{Name: "date_col", Type: bigquery.DateFieldType, Required: true},
+			{Name: "array_date", Type: bigquery.DateFieldType, Repeated: true},
+		},
+		TableConstraints: &bigquery.TableConstraints{
+			PrimaryKey: &bigquery.PrimaryKey{Columns: []string{"id"}},
+		},
+	}))
+	defer func() {
+		if err := table.Delete(ctx); err != nil {
+			t.Logf("Warning: failed to delete test table %s: %v", srcTable, err)
+		}
+	}()
+
+	type TestRow struct {
+		ArrayDate []civil.Date `bigquery:"array_date"`
+		DateCol   civil.Date   `bigquery:"date_col"`
+		ID        int64        `bigquery:"id"`
+	}
+	minDate := civil.Date{Year: 1, Month: 1, Day: 1}
+	maxDate := civil.Date{Year: 9999, Month: 12, Day: 31}
+	inRange := civil.Date{Year: 2024, Month: 1, Day: 15}
+	require.NoError(t, table.Inserter().Put(ctx, []TestRow{
+		{ID: 1, DateCol: maxDate, ArrayDate: []civil.Date{minDate, inRange, maxDate}},
+		{ID: 2, DateCol: minDate, ArrayDate: []civil.Date{}},
+		{ID: 3, DateCol: inRange, ArrayDate: []civil.Date{inRange}},
+	}))
+
+	connectionGen := e2e.FlowConnectionGenerationConfig{
+		FlowJobName: e2e.AddSuffix(s, srcTable),
+		TableMappings: []*protos.TableMapping{
+			{
+				SourceTableIdentifier:      fmt.Sprintf("%s.%s", source.config.DatasetId, srcTable),
+				DestinationTableIdentifier: s.DestinationTable(dstTable),
+			},
+		},
+		Destination: s.Peer().Name,
+	}
+	flowConnConfig := connectionGen.GenerateFlowConnectionConfigs(s)
+	flowConnConfig.DoInitialSnapshot = true
+	flowConnConfig.InitialSnapshotOnly = true
+	flowConnConfig.SnapshotStagingPath = bigQueryTestStagingPath(s, srcTable)
+
+	tc := e2e.NewTemporalClient(t)
+	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
+	e2e.EnvWaitForCount(env, s, "out of range dates replicated", dstTable, "id", 3)
+
+	// date_col is Date32: older ClickHouse versions saturate to 1900-01-01..2299-12-31, newer ones store the value
+	// as is, so the expected value is what toDate32 yields on the same server. array_date is Array(Date), which
+	// saturates to 1970-01-01..2149-06-06 everywhere.
+	rows, err := s.GetRows(dstTable, "id,toString(date_col),arrayStringConcat(arrayMap(x -> toString(x), array_date), ','),"+
+		"toString(toDate32('0001-01-01')),toString(toDate32('9999-12-31'))")
+	require.NoError(t, err)
+	require.Len(t, rows.Records, 3)
+	chMin := rows.Records[0][3].Value().(string)
+	chMax := rows.Records[0][4].Value().(string)
+	require.Contains(t, []string{"1900-01-01", "0001-01-01"}, chMin)
+	require.Contains(t, []string{"2299-12-31", "9999-12-31"}, chMax)
+
+	actual := make([][]any, 0, len(rows.Records))
+	for _, record := range rows.Records {
+		actual = append(actual, []any{record[0].Value(), record[1].Value(), record[2].Value()})
+	}
+	require.Equal(t, [][]any{
+		{int64(1), chMax, "1970-01-01,2024-01-15,2149-06-06"},
+		{int64(2), chMin, ""},
+		{int64(3), "2024-01-15", "2024-01-15"},
+	}, actual)
 
 	env.Cancel(ctx)
 }
@@ -1045,6 +1293,7 @@ func (s BigQueryClickhouseSuite) Test_JSON_Support() {
 	tc := e2e.NewTemporalClient(t)
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 
+	// Streaming inserts can take seconds to become visible to queries, so keep re-reading the source.
 	e2e.EnvWaitForEqualTablesWithNames(env, s, "JSON data replicated", srcTable, dstTable, "id,name")
 
 	t.Log("Verifying JSON data in ClickHouse")
@@ -1148,6 +1397,7 @@ func (s BigQueryClickhouseSuite) Test_GCS_Cleanup_After_Initial_Load() {
 	tc := e2e.NewTemporalClient(t)
 	env := e2e.ExecutePeerflow(t, tc, flowConnConfig)
 
+	// Streaming inserts can take seconds to become visible to queries, so keep re-reading the source.
 	e2e.EnvWaitForEqualTablesWithNames(env, s, "data replicated", srcTable, dstTable, "id")
 
 	t.Log("Verifying data in ClickHouse")

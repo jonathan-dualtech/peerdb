@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/jackc/pgerrcode"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/PeerDB-io/peerdb/flow/connectors/postgres/ddl"
 	"github.com/PeerDB-io/peerdb/flow/connectors/utils"
 	"github.com/PeerDB-io/peerdb/flow/generated/protos"
 	"github.com/PeerDB-io/peerdb/flow/internal"
@@ -83,6 +86,11 @@ func (c *PostgresConnector) SyncPg(ctx context.Context, req *model.SyncRecordsRe
 	return syncRecordsCore(ctx, c, req)
 }
 
+// ddlApplier stores and applies DDL replicated from a Postgres source (connectors/postgres/ddl).
+func (c *PostgresConnector) ddlApplier() *ddl.Applier {
+	return ddl.NewApplier(c.conn, c.logger, c.metadataSchema)
+}
+
 // syncRecordsCore pushes records to the destination.
 func syncRecordsCore[Items model.Items](
 	ctx context.Context,
@@ -94,14 +102,25 @@ func syncRecordsCore[Items model.Items](
 
 	numRecords := int64(0)
 	tableNameRowsMapping := utils.InitialiseTableRowsMap(req.TableMappings)
+	// rows of a record that writes more than one, waiting for the next calls
+	var pendingRows [][]any
+	// with replicated DDL, raw rows carry the number of DDL statements before them in the batch
+	var ddls []ddl.PendingDDL
 	streamReadFunc := func() ([]any, error) {
+		if len(pendingRows) > 0 {
+			row := pendingRows[0]
+			pendingRows = pendingRows[1:]
+			numRecords += 1
+			return row, nil
+		}
 		for record := range req.Records.GetRecords() {
 			var row []any
 			switch typedRecord := record.(type) {
 			case *model.InsertRecord[Items]:
 				itemsJSON, err := typedRecord.Items.ToJSONWithOptions(model.ToJSONOptions{
-					UnnestColumns: nil,
-					HStoreAsJSON:  false,
+					UnnestColumns:   nil,
+					HStoreAsJSON:    false,
+					NilBytesAsEmpty: true,
 				})
 				if err != nil {
 					return nil, fmt.Errorf("failed to serialize insert record items to JSON: %w", err)
@@ -120,15 +139,17 @@ func syncRecordsCore[Items model.Items](
 
 			case *model.UpdateRecord[Items]:
 				newItemsJSON, err := typedRecord.NewItems.ToJSONWithOptions(model.ToJSONOptions{
-					UnnestColumns: nil,
-					HStoreAsJSON:  false,
+					UnnestColumns:   nil,
+					HStoreAsJSON:    false,
+					NilBytesAsEmpty: true,
 				})
 				if err != nil {
 					return nil, fmt.Errorf("failed to serialize update record new items to JSON: %w", err)
 				}
 				oldItemsJSON, err := typedRecord.OldItems.ToJSONWithOptions(model.ToJSONOptions{
-					UnnestColumns: nil,
-					HStoreAsJSON:  false,
+					UnnestColumns:   nil,
+					HStoreAsJSON:    false,
+					NilBytesAsEmpty: true,
 				})
 				if err != nil {
 					return nil, fmt.Errorf("failed to serialize update record old items to JSON: %w", err)
@@ -147,8 +168,9 @@ func syncRecordsCore[Items model.Items](
 
 			case *model.DeleteRecord[Items]:
 				itemsJSON, err := typedRecord.Items.ToJSONWithOptions(model.ToJSONOptions{
-					UnnestColumns: nil,
-					HStoreAsJSON:  false,
+					UnnestColumns:   nil,
+					HStoreAsJSON:    false,
+					NilBytesAsEmpty: true,
 				})
 				if err != nil {
 					return nil, fmt.Errorf("failed to serialize delete record items to JSON: %w", err)
@@ -168,6 +190,28 @@ func syncRecordsCore[Items model.Items](
 			case *model.MessageRecord[Items]:
 				continue
 
+			case *model.TruncateRecord[Items]:
+				rows, err := truncateRows(req.Version, req.SyncBatchID, typedRecord)
+				if err != nil {
+					return nil, err
+				}
+				if len(rows) == 0 {
+					continue
+				}
+				row, pendingRows = rows[0], append(pendingRows, rows[1:]...)
+
+			case *model.DDLRecord[Items]:
+				if !req.ReplicateDDL {
+					return nil, fmt.Errorf("DDL record at LSN %d in a mirror that does not replicate DDL", typedRecord.CheckpointID)
+				}
+				ddls = append(ddls, ddl.PendingDDL{
+					Seq:            int32(len(ddls)),
+					LSN:            typedRecord.CheckpointID,
+					Payload:        typedRecord.Payload,
+					MirroredTables: typedRecord.MirroredTables,
+				})
+				continue
+
 			default:
 				return nil, fmt.Errorf("unsupported record type for Postgres flow connector: %T", typedRecord)
 			}
@@ -179,6 +223,16 @@ func syncRecordsCore[Items model.Items](
 
 		return nil, nil
 	}
+	readRow := streamReadFunc
+	if req.ReplicateDDL {
+		readRow = func() ([]any, error) {
+			row, err := streamReadFunc()
+			if row != nil {
+				row = append(row, int32(len(ddls)))
+			}
+			return row, err
+		}
+	}
 
 	syncRecordsTx, err := c.conn.Begin(ctx)
 	if err != nil {
@@ -186,12 +240,15 @@ func syncRecordsCore[Items model.Items](
 	}
 	defer shared.RollbackTx(syncRecordsTx, c.logger)
 
+	copyColumns := []string{
+		"_peerdb_uid", "_peerdb_timestamp", "_peerdb_destination_table_name", "_peerdb_data",
+		"_peerdb_record_type", "_peerdb_match_data", "_peerdb_batch_id", "_peerdb_unchanged_toast_columns",
+	}
+	if req.ReplicateDDL {
+		copyColumns = append(copyColumns, ddl.SeqColumn)
+	}
 	syncedRecordsCount, err := syncRecordsTx.CopyFrom(ctx, pgx.Identifier{c.metadataSchema, rawTableIdentifier},
-		[]string{
-			"_peerdb_uid", "_peerdb_timestamp", "_peerdb_destination_table_name", "_peerdb_data",
-			"_peerdb_record_type", "_peerdb_match_data", "_peerdb_batch_id", "_peerdb_unchanged_toast_columns",
-		},
-		pgx.CopyFromFunc(streamReadFunc))
+		copyColumns, pgx.CopyFromFunc(readRow))
 	if err != nil {
 		return nil, fmt.Errorf("error syncing records: %w", err)
 	}
@@ -203,18 +260,29 @@ func syncRecordsCore[Items model.Items](
 	c.logger.Info(fmt.Sprintf("synced %d records to Postgres table %s via COPY",
 		syncedRecordsCount, rawTableIdentifier))
 
-	// updating metadata with new offset and syncBatchID
+	if len(ddls) > 0 {
+		if err := c.ddlApplier().StoreBatch(ctx, syncRecordsTx, req.FlowJobName, req.SyncBatchID, ddls); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(req.Records.SchemaDeltas) != 0 {
+		if err := c.prepareSyncSchema(ctx, req.FlowJobName, req.Records.SchemaDeltas); err != nil {
+			return nil, err
+		}
+	}
+
+	// Take the metadata row lock only after DDL finishes. Normalize holds table
+	// locks before updating this row, so the reverse order can deadlock.
 	lastCP := req.Records.GetLastCheckpoint()
 	if err := c.updateSyncMetadata(ctx, req.FlowJobName, lastCP, req.SyncBatchID, syncRecordsTx); err != nil {
 		return nil, err
 	}
-	// transaction commits
 	if err := syncRecordsTx.Commit(ctx); err != nil {
 		return nil, err
 	}
-
-	if err := c.ReplayTableSchemaDeltas(ctx, req.Env, req.FlowJobName, req.TableMappings, req.Records.SchemaDeltas, nil); err != nil {
-		return nil, fmt.Errorf("failed to sync schema changes: %w", err)
+	if len(ddls) > 0 {
+		c.logger.Info("synced replicated DDL", slog.Int64("batchID", req.SyncBatchID), slog.Int("statements", len(ddls)))
 	}
 
 	return &model.SyncResponse{
@@ -224,6 +292,26 @@ func syncRecordsCore[Items model.Items](
 		TableNameRowsMapping: tableNameRowsMapping,
 		TableSchemaDeltas:    req.Records.SchemaDeltas,
 	}, nil
+}
+
+// Destination DDL must commit before the catalog schema: once the catalog knows a
+// column, source replay may no longer emit its schema delta.
+func (c *PostgresConnector) prepareSyncSchema(ctx context.Context, flowName string, deltas []*protos.TableSchemaDelta) error {
+	// c.conn has an open transaction containing the raw records. Use a separate
+	// connection so DDL can commit before that transaction saves the checkpoint.
+	ddlConn, err := NewPostgresConnFromConfig(ctx, c.conn.Config(), c.Config.TlsHost, c.rdsAuth, c.cloudSQLDialer, c.ssh)
+	if err != nil {
+		return fmt.Errorf("failed to connect for sync schema changes: %w", err)
+	}
+	defer ddlConn.Close(ctx)
+	if err := c.replayTableSchemaDeltas(ctx, ddlConn, deltas); err != nil {
+		return fmt.Errorf("failed to sync schema changes: %w", err)
+	}
+	catalogPool, err := internal.GetCatalogConnectionPoolFromEnv(ctx)
+	if err != nil {
+		return err
+	}
+	return internal.ApplySchemaDeltasToCatalog(ctx, catalogPool, flowName, deltas)
 }
 
 func (c *PostgresConnector) NormalizeRecords(
@@ -262,6 +350,11 @@ func (c *PostgresConnector) NormalizeRecords(
 		return model.NormalizeResponse{}, err
 	}
 
+	alwaysIdentityColumns, err := getAlwaysIdentityColumns(ctx, c.conn, slices.Collect(maps.Keys(req.TableNameSchemaMapping)))
+	if err != nil {
+		return model.NormalizeResponse{}, err
+	}
+
 	normalizeStmtGen := normalizeStmtGenerator{
 		Logger:             c.logger,
 		rawTableName:       rawTableIdentifier,
@@ -270,41 +363,73 @@ func (c *PostgresConnector) NormalizeRecords(
 			SoftDeleteColName: req.SoftDeleteColName,
 			SyncedAtColName:   req.SyncedAtColName,
 		},
-		supportsMerge:  pgversion >= shared.POSTGRES_15,
-		metadataSchema: c.metadataSchema,
+		supportsMerge:         pgversion >= shared.POSTGRES_15,
+		metadataSchema:        c.metadataSchema,
+		alwaysIdentityColumns: alwaysIdentityColumns,
 	}
 
-	totalRowsAffected := 0
-	for batchID := normBatchID + 1; batchID <= req.SyncBatchID; batchID++ {
-		unchangedToastColumnsMap, err := c.getTableNametoUnchangedCols(ctx, req.FlowJobName, batchID)
+	rows := 0
+	var notices []error
+	if req.ReplicateDDL {
+		// one transaction per batch applies the DDL between the rows around it, so it ignores
+		// PEERDB_POSTGRES_NORMALIZE_PARALLELISM: a table committed on its own would see the DDL out of order
+		res, err := c.normalizeRecordsWithDDL(ctx, req, normBatchID, &normalizeStmtGen)
 		if err != nil {
 			return model.NormalizeResponse{}, err
 		}
-		normalizeStmtGen.unchangedToastColumnsMap = unchangedToastColumnsMap
+		rows, notices = res.Rows, res.Notices
+	} else {
+		parallelism, err := internal.PeerDBPostgresNormalizeParallelism(ctx, req.Env)
+		if err != nil {
+			return model.NormalizeResponse{}, err
+		}
+		if parallelism < 1 {
+			return model.NormalizeResponse{}, fmt.Errorf("PEERDB_POSTGRES_NORMALIZE_PARALLELISM must be at least 1, got %d", parallelism)
+		}
+		// c.conn applies tables too, so it counts toward the parallelism
+		workers := make([]*pgx.Conn, 0, max(min(parallelism, len(req.TableNameSchemaMapping))-1, 0))
+		defer func() {
+			for _, conn := range workers {
+				conn.Close(ctx)
+			}
+		}()
+		for range cap(workers) {
+			conn, err := NewPostgresConnFromConfig(ctx, c.conn.Config(), c.Config.TlsHost, c.rdsAuth, c.cloudSQLDialer, c.ssh)
+			if err != nil {
+				return model.NormalizeResponse{}, fmt.Errorf("failed to connect for concurrent normalize: %w", err)
+			}
+			workers = append(workers, conn)
+			// a worker idles while a batch has no table for it
+			setIdleSessionTimeout(ctx, conn, c.logger)
+		}
 
-		destinationTableNames, err := c.getDistinctTableNamesInBatch(
-			ctx, req.FlowJobName, batchID, req.TableNameSchemaMapping)
-		if err != nil {
-			return model.NormalizeResponse{}, err
+		for batchID := normBatchID + 1; batchID <= req.SyncBatchID; batchID++ {
+			unchangedToastColumnsMap, err := c.getTableNametoUnchangedCols(ctx, req.FlowJobName, batchID)
+			if err != nil {
+				return model.NormalizeResponse{}, err
+			}
+			normalizeStmtGen.unchangedToastColumnsMap = unchangedToastColumnsMap
+
+			rowsAffected, err := c.normalizeBatch(ctx, batchID, req, &normalizeStmtGen, workers)
+			if err != nil {
+				return model.NormalizeResponse{}, err
+			}
+			rows += rowsAffected
+			c.logger.Info("normalize: committed batch to destination",
+				slog.Int64("batchID", batchID),
+				slog.Int64("syncBatchID", req.SyncBatchID),
+				slog.Int("rowsAffected", rowsAffected),
+			)
 		}
-		rowsAffected, err := c.normalizeBatch(ctx, batchID, req, destinationTableNames, &normalizeStmtGen)
-		if err != nil {
-			return model.NormalizeResponse{}, err
-		}
-		totalRowsAffected += rowsAffected
-		c.logger.Info("normalize: committed batch to destination",
-			slog.Int64("batchID", batchID),
-			slog.Int64("syncBatchID", req.SyncBatchID),
-			slog.Int("rowsAffected", rowsAffected),
-		)
 	}
-	c.logger.Info(fmt.Sprintf("normalized %d records", totalRowsAffected))
+	c.logger.Info("normalized records", slog.Int("rows", rows))
 
 	c.cleanupOldRawBatches(ctx, req.Env, rawTableIdentifier, req.SyncBatchID)
 
 	return model.NormalizeResponse{
 		StartBatchID: normBatchID + 1,
 		EndBatchID:   req.SyncBatchID,
+		DDLNotices:   notices,
 	}, nil
 }
 
@@ -345,78 +470,41 @@ func (c *PostgresConnector) cleanupOldRawBatches(
 	)
 }
 
-type batchEntry struct {
-	tableName string
-	statement string
-}
-
-func (c *PostgresConnector) normalizeBatch(
-	ctx context.Context,
-	batchID int64,
-	req *model.NormalizeRecordsRequest,
-	destinationTableNames []string,
-	normalizeStmtGen *normalizeStmtGenerator,
-) (int, error) {
-	tx, err := c.conn.Begin(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("error starting transaction for normalizing records: %w", err)
-	}
-	defer shared.RollbackTx(tx, c.logger)
-
-	for _, tableName := range destinationTableNames {
-		if schema, ok := normalizeStmtGen.tableSchemaMapping[tableName]; ok && schema.System == protos.TypeSystem_PG {
-			if _, err := tx.Exec(ctx, setSessionReplicaRoleSQL); err != nil {
-				return 0, fmt.Errorf("failed to set session_replication_role to replica: %w", err)
-			}
-			break
-		}
-	}
-
-	batch := &pgx.Batch{}
-	var entries []batchEntry
-	for _, destinationTableName := range destinationTableNames {
-		normalizeStatements := normalizeStmtGen.generateNormalizeStatements(destinationTableName)
-		for _, stmt := range normalizeStatements {
-			batch.Queue(stmt, batchID, destinationTableName)
-			entries = append(entries, batchEntry{tableName: destinationTableName, statement: stmt})
-		}
-	}
-	batch.Queue(
-		fmt.Sprintf(updateMetadataForNormalizeRecordsSQL, c.metadataSchema, mirrorJobsTableIdentifier),
-		batchID, req.FlowJobName,
-	)
-
-	results := tx.SendBatch(ctx, batch)
-	defer results.Close()
-
-	totalRowsAffected := 0
-	for _, entry := range entries {
-		ct, err := results.Exec()
+// getAlwaysIdentityColumns returns, per destination table, the GENERATED ALWAYS AS IDENTITY columns
+// (e.g. recreated by pg_dump from the source), which normalize must insert with OVERRIDING SYSTEM VALUE
+// and must not update.
+func getAlwaysIdentityColumns(
+	ctx context.Context, conn interface {
+		Query(context.Context, string, ...any) (pgx.Rows, error)
+	}, tables []string,
+) (map[string][]string, error) {
+	quotedTables := make([]string, 0, len(tables))
+	for _, table := range tables {
+		parsed, err := common.ParseTableIdentifier(table)
 		if err != nil {
-			c.logger.Error("error executing normalize statement",
-				slog.String("statement", entry.statement),
-				slog.Int64("batchID", batchID),
-				slog.String("destinationTableName", entry.tableName),
-				slog.Any("error", err),
-			)
-			return 0, fmt.Errorf("error executing normalize statement for table %s: %w", entry.tableName, err)
+			return nil, err
 		}
-		totalRowsAffected += int(ct.RowsAffected())
+		quotedTables = append(quotedTables, parsed.String())
 	}
 
-	if _, err := results.Exec(); err != nil {
-		return 0, fmt.Errorf("failed to update metadata for NormalizeTables: %w", err)
+	rows, err := conn.Query(ctx, `SELECT t.idx, a.attname
+		FROM unnest($1::text[]) WITH ORDINALITY AS t(name, idx)
+		JOIN pg_attribute a ON a.attrelid = to_regclass(t.name)
+		WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attidentity = 'a'`, quotedTables)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get identity columns of destination tables: %w", err)
 	}
-
-	if err := results.Close(); err != nil {
-		return 0, fmt.Errorf("failed to close batch results: %w", err)
+	result := make(map[string][]string)
+	var idx int64
+	var column string
+	if _, err := pgx.ForEachRow(rows, []any{&idx, &column}, func() error {
+		table := tables[idx-1]
+		result[table] = append(result[table], column)
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("failed to scan identity columns of destination tables: %w", err)
 	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return 0, fmt.Errorf("failed to commit normalize transaction: %w", err)
-	}
-
-	return totalRowsAffected, nil
+	return result, nil
 }
 
 // CreateRawTable creates a raw table, implementing the Connector interface.
@@ -448,6 +536,12 @@ func (c *PostgresConnector) CreateRawTable(ctx context.Context, req *protos.Crea
 		return nil, fmt.Errorf("error creating destination table index on raw table: %w", err)
 	}
 
+	if req.ReplicateDdl {
+		if err := c.ddlApplier().EnsureTables(ctx, createRawTableTx, rawTableIdentifier); err != nil {
+			return nil, err
+		}
+	}
+
 	if err := createRawTableTx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("error committing transaction for creating raw table: %w", err)
 	}
@@ -474,6 +568,7 @@ func (c *PostgresConnector) SetupNormalizedTable(
 	config *protos.SetupNormalizedTableBatchInput,
 	tableIdentifier string,
 	tableSchema *protos.TableSchema,
+	_ protos.DBType,
 ) (bool, error) {
 	createNormalizedTablesTx := tx.(pgx.Tx)
 
@@ -511,8 +606,6 @@ func (c *PostgresConnector) SetupNormalizedTable(
 	return false, nil
 }
 
-// replayTableSchemaDeltaCore changes a destination table to match the schema at source
-// This could involve adding or dropping multiple columns.
 func (c *PostgresConnector) ReplayTableSchemaDeltas(
 	ctx context.Context,
 	_ map[string]string,
@@ -520,13 +613,18 @@ func (c *PostgresConnector) ReplayTableSchemaDeltas(
 	_ []*protos.TableMapping,
 	schemaDeltas []*protos.TableSchemaDelta,
 	_ []string,
+	_ uint32, _ protos.DBType,
 ) error {
+	return c.replayTableSchemaDeltas(ctx, c.conn, schemaDeltas)
+}
+
+func (c *PostgresConnector) replayTableSchemaDeltas(ctx context.Context, conn *pgx.Conn, schemaDeltas []*protos.TableSchemaDelta) error {
 	if len(schemaDeltas) == 0 {
 		return nil
 	}
 
 	// Postgres is cool and supports transactional DDL. So we use a transaction.
-	tableSchemaModifyTx, err := c.conn.Begin(ctx)
+	tableSchemaModifyTx, err := conn.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("error starting transaction for schema modification: %w",
 			err)
@@ -599,6 +697,9 @@ func (c *PostgresConnector) SyncFlowCleanup(ctx context.Context, jobName string)
 		fmt.Sprintf(dropTableIfExistsSQL, c.metadataSchema, getRawTableIdentifier(jobName)), syncFlowCleanupTx,
 	); err != nil {
 		return fmt.Errorf("unable to drop raw table: %w", err)
+	}
+	if err := c.ddlApplier().DropMirror(ctx, syncFlowCleanupTx, jobName); err != nil {
+		return err
 	}
 
 	mirrorJobsTableExists, err := c.tableExists(ctx, &common.QualifiedTable{

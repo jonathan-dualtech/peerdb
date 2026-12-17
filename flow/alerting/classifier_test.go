@@ -46,7 +46,7 @@ import (
 func TestPostgresDNSErrorShouldBeConnectivity(t *testing.T) {
 	t.Parallel()
 
-	config, err := pgx.ParseConfig("postgres://non-existent.domain.name.here:123/db")
+	config, err := pgx.ParseConfig("postgres://non-existent.domain.invalid:123/db")
 	require.NoError(t, err)
 	_, err = pgx.ConnectConfig(t.Context(), config)
 	errorClass, errInfo := GetErrorClass(t.Context(), err)
@@ -135,6 +135,27 @@ func TestUnwrappedPgErrorShouldKeepPostgresSource(t *testing.T) {
 	}, errInfo, "Unexpected error info")
 }
 
+func TestDDLReplicationErrorWrappingPgErrorShouldKeepDDLCode(t *testing.T) {
+	t.Parallel()
+
+	pgErr := &pgconn.PgError{Code: pgerrcode.InsufficientPrivilege, Message: "must be owner of table events"}
+	err := fmt.Errorf("normalize: %w",
+		exceptions.NewDDLReplicationError("public.events", `failed to apply "ALTER TABLE"`, pgErr, true))
+	errorClass, errInfo := GetErrorClass(t.Context(), err)
+	require.Equal(t, ErrorNotifyDDLReplication, errorClass)
+	require.Equal(t, ErrorInfo{Source: ErrorSourcePostgres, Code: "DDL_REPLICATION_BLOCKED"}, errInfo)
+
+	err = exceptions.NewDDLReplicationError("public.events", "table rewritten", pgErr, false)
+	errorClass, errInfo = GetErrorClass(t.Context(), err)
+	require.Equal(t, ErrorNotifyDDLReplication, errorClass)
+	require.Equal(t, ErrorInfo{Source: ErrorSourcePostgres, Code: "DDL_REPLICATION_NOTICE"}, errInfo)
+
+	err = exceptions.NewDDLReplicationError("", "cannot read the DDL message at LSN 0/10", pgconn.ErrConnClosed, true)
+	errorClass, errInfo = GetErrorClass(t.Context(), err)
+	require.Equal(t, ErrorNotifyConnectivity, errorClass)
+	require.Equal(t, ErrorInfo{Source: ErrorSourceNet, Code: "CONN_CLOSED"}, errInfo)
+}
+
 func TestQRepMissingWatermarkTableShouldBeSourceTableMissing(t *testing.T) {
 	t.Parallel()
 
@@ -154,7 +175,7 @@ func TestQRepMissingWatermarkTableShouldBeSourceTableMissing(t *testing.T) {
 func TestOtherDNSErrorsShouldBeConnectivity(t *testing.T) {
 	t.Parallel()
 
-	hostName := "non-existent.domain.name.here"
+	hostName := "non-existent.domain.invalid"
 	_, err := net.Dial("tcp", hostName+":123")
 	errorClass, errInfo := GetErrorClass(t.Context(), err)
 	assert.Equal(t, ErrorNotifyConnectivity, errorClass, "Unexpected error class")
@@ -748,6 +769,21 @@ func TestPostgresUniqueViolationOnNormalize(t *testing.T) {
 	}, errInfo, "Unexpected error info")
 }
 
+func TestPostgresNotNullViolationOnNormalize(t *testing.T) {
+	err := &pgconn.PgError{
+		Severity: "ERROR",
+		Code:     pgerrcode.NotNullViolation,
+		Message:  `null value in column "clientId" of relation "CarePlan" violates not-null constraint`,
+	}
+	errorClass, errInfo := GetErrorClass(t.Context(),
+		fmt.Errorf("failed to normalize records: error executing normalize statement for table public.CarePlan: %w", err))
+	assert.Equal(t, ErrorNotifyConstraintViolation, errorClass, "Unexpected error class")
+	assert.Equal(t, ErrorInfo{
+		Source: ErrorSourcePostgres,
+		Code:   pgerrcode.NotNullViolation,
+	}, errInfo, "Unexpected error info")
+}
+
 func TestPostgresExtensionNotAvailableOnSchemaDump(t *testing.T) {
 	for name, message := range map[string]string{
 		"not available": `psql failed: exit status 3
@@ -1267,6 +1303,13 @@ func TestTemporalKnownErrorsShouldBeCorrectlyClassified(t *testing.T) {
 				Code:   exceptions.ApplicationErrorTypeIrrecoverableExistingSlot.String(),
 			},
 		},
+		exceptions.ApplicationErrorTypeIrrecoverableSnapshotNoProgress: {
+			errorClass: ErrorNotifySnapshotNoProgress,
+			errInfo: ErrorInfo{
+				Source: ErrorSourceOther,
+				Code:   exceptions.ApplicationErrorTypeIrrecoverableSnapshotNoProgress.String(),
+			},
+		},
 	} {
 		t.Run(code.String(), func(t *testing.T) {
 			errorClass, errInfo := GetErrorClass(t.Context(), temporal.NewNonRetryableApplicationError(
@@ -1452,6 +1495,92 @@ func TestMongoFailedToParseWithoutResumeTokenStaysOther(t *testing.T) {
 		Source: ErrorSourceMongoDB,
 		Code:   "9",
 	}, errInfo, "Unexpected error info")
+}
+
+func TestMongoSocketIOErrorShouldBeRecoverable(t *testing.T) {
+	err := mongo.CommandError{
+		Code:    29,
+		Message: "Socket IO error",
+	}
+	errorClass, errInfo := GetErrorClass(t.Context(), fmt.Errorf("change stream error: %w", err))
+	assert.Equal(t, ErrorRetryRecoverable, errorClass, "Unexpected error class")
+	assert.Equal(t, ErrorInfo{
+		Source: ErrorSourceMongoDB,
+		Code:   "29",
+	}, errInfo, "Unexpected error info")
+}
+
+func TestMongoNonExistentPathWithoutSocketIOErrorStaysOther(t *testing.T) {
+	err := mongo.CommandError{
+		Code:    29,
+		Name:    "NonExistentPath",
+		Message: "cannot use the part (a) of (a.b) to traverse the element",
+	}
+	errorClass, errInfo := GetErrorClass(t.Context(), fmt.Errorf("change stream error: %w", err))
+	assert.Equal(t, ErrorOther, errorClass, "Unexpected error class")
+	assert.Equal(t, ErrorInfo{
+		Source: ErrorSourceMongoDB,
+		Code:   "29",
+	}, errInfo, "Unexpected error info")
+}
+
+func TestMongoConnectionClosedShouldBeRecoverable(t *testing.T) {
+	err := mongo.CommandError{
+		Code:    36,
+		Message: "Connection closed",
+	}
+	errorClass, errInfo := GetErrorClass(t.Context(), fmt.Errorf("change stream error: %w", err))
+	require.Equal(t, ErrorRetryRecoverable, errorClass)
+	require.Equal(t, ErrorInfo{
+		Source: ErrorSourceMongoDB,
+		Code:   "36",
+	}, errInfo)
+}
+
+func TestMongoRemoteChangeDetectedWithoutConnectionClosedStaysOther(t *testing.T) {
+	err := mongo.CommandError{
+		Code:    36,
+		Name:    "RemoteChangeDetected",
+		Message: "remote change detected",
+	}
+	errorClass, errInfo := GetErrorClass(t.Context(), fmt.Errorf("change stream error: %w", err))
+	require.Equal(t, ErrorOther, errorClass)
+	require.Equal(t, ErrorInfo{
+		Source: ErrorSourceMongoDB,
+		Code:   "36",
+	}, errInfo)
+}
+
+func TestMongoMaxTimeMSExpiredWaitingForSnapshotShouldBeRecoverable(t *testing.T) {
+	// the driver wraps every MaxTimeMSExpired error with context.DeadlineExceeded
+	err := mongo.CommandError{
+		Code: 50,
+		Name: "MaxTimeMSExpired",
+		Message: "Error waiting for snapshot not less than { ts: Timestamp(1794773779, 657), t: -1 }, " +
+			"current relevant optime is { ts: Timestamp(1794773689, 892), t: 85 }. :: caused by :: operation exceeded time limit",
+		Wrapped: context.DeadlineExceeded,
+	}
+	errorClass, errInfo := GetErrorClass(t.Context(), fmt.Errorf("client-side update lookup failed: %w", err))
+	require.Equal(t, ErrorRetryRecoverable, errorClass)
+	require.Equal(t, ErrorInfo{
+		Source: ErrorSourceMongoDB,
+		Code:   "50",
+	}, errInfo)
+}
+
+func TestMongoMaxTimeMSExpiredOtherwiseStaysOther(t *testing.T) {
+	err := mongo.CommandError{
+		Code:    50,
+		Name:    "MaxTimeMSExpired",
+		Message: "operation exceeded time limit",
+		Wrapped: context.DeadlineExceeded,
+	}
+	errorClass, errInfo := GetErrorClass(t.Context(), fmt.Errorf("change stream error: %w", err))
+	require.Equal(t, ErrorOther, errorClass)
+	require.Equal(t, ErrorInfo{
+		Source: ErrorSourceMongoDB,
+		Code:   "50",
+	}, errInfo)
 }
 
 func TestMongoTooManyCursorsOpenedShouldNotifyUser(t *testing.T) {
@@ -1740,6 +1869,47 @@ func TestMySQLExecuteError(t *testing.T) {
 	}, errInfo)
 }
 
+func TestTLSRecordVersionMismatch(t *testing.T) {
+	t.Parallel()
+
+	recordErr := tls.RecordHeaderError{
+		Msg:          "received record with version 0 when expecting version 303",
+		RecordHeader: [5]byte{0x45, 0x00, 0x00, 0x00, 0x66},
+	}
+	recoverable := ErrorInfo{
+		Source: ErrorSourceNet,
+		Code:   "tls.RecordHeaderError",
+	}
+
+	// Postgres CDC source creation, as logged by the SyncFlow activity
+	cdcErr := fmt.Errorf("error checking publish_via_partition_root for publication %s: %w", "test_publication", recordErr)
+	errorClass, errInfo := GetErrorClass(t.Context(), cdcErr)
+	assert.Equal(t, ErrorRetryRecoverable, errorClass)
+	assert.Equal(t, recoverable, errInfo)
+
+	errorClass, errInfo = GetErrorClass(t.Context(), fmt.Errorf("failed in pull records when: %w", cdcErr))
+	assert.Equal(t, ErrorRetryRecoverable, errorClass)
+	assert.Equal(t, recoverable, errInfo)
+
+	// A tunnel already known to be bad keeps its SSH classification
+	errorClass, errInfo = GetErrorClass(t.Context(),
+		exceptions.NewSSHTunnelConnectionError(fmt.Errorf("ReceiveMessage failed: %w", recordErr)))
+	assert.Equal(t, ErrorNotifyConnectivity, errorClass)
+	assert.Equal(t, ErrorInfo{
+		Source: ErrorSourceSSH,
+		Code:   "TUNNEL_CONNECTION_LOST",
+	}, errInfo)
+
+	// Other record header errors are not covered
+	errorClass, errInfo = GetErrorClass(t.Context(),
+		fmt.Errorf("error getting major version: %w", tls.RecordHeaderError{Msg: "oversized record received with length 20527"}))
+	assert.Equal(t, ErrorOther, errorClass)
+	assert.Equal(t, ErrorInfo{
+		Source: ErrorSourceOther,
+		Code:   "UNKNOWN",
+	}, errInfo)
+}
+
 func TestClickHouseTooManyPartsWithTableName(t *testing.T) {
 	err := &clickhouse.Exception{
 		Code: int32(chproto.ErrTooManyParts),
@@ -1771,6 +1941,21 @@ func TestClickHouseTooManyTablesDuringTableCreationShouldNotifyUser(t *testing.T
 	assert.Equal(t, ErrorInfo{
 		Source: ErrorSourceClickHouse,
 		Code:   strconv.Itoa(int(chproto.ErrTooManyTables)),
+	}, errInfo)
+}
+
+func TestInvalidRawSQLSettingDuringTableCreationShouldNotifyUser(t *testing.T) {
+	t.Parallel()
+
+	errorClass, errInfo := GetErrorClass(t.Context(), fmt.Errorf("error while generating create table sql: %w",
+		exceptions.NewClickHouseNormalizedTableCreationError(peerdb_clickhouse.ValidateExpression("id) --"), "test")))
+	assert.Equal(t, ErrorNotifyInvalidDestinationTableDefinition, errorClass)
+	assert.Equal(t, ErrorInfo{
+		Source: ErrorSourceOther,
+		Code:   "UNKNOWN",
+		AdditionalAttributes: map[AdditionalErrorAttributeKey]string{
+			ErrorAttributeKeyTable: "test",
+		},
 	}, errInfo)
 }
 
@@ -1839,6 +2024,30 @@ func TestMySQLUnsupportedDDLShouldNotifyUser(t *testing.T) {
 		Code:   "UNSUPPORTED_SCHEMA_CHANGE",
 		AdditionalAttributes: map[AdditionalErrorAttributeKey]string{
 			ErrorAttributeKeyTable: "test_db.test_table",
+		},
+	}, errInfo)
+}
+
+func TestMySQLDateIntoTimestampShouldNotifyUnsupportedSchemaChange(t *testing.T) {
+	t.Parallel()
+
+	// before the converter wraps it, the date-only value surfaces as a bare parse error
+	bare := errors.New(
+		`[cdc] failed to pull records: parsing time "2012-04-15" as "2006-01-02 15:04:05.999999": cannot parse "" as "15"`)
+	errorClass, _ := GetErrorClass(t.Context(), bare)
+	assert.Equal(t, ErrorOther, errorClass)
+
+	err := exceptions.NewMySQLIncompatibleColumnTypeError(
+		"yamanai.squushy_overtide", "gamily", mysql.MYSQL_TYPE_DATE, "string", "timestamp")
+	errorClass, errInfo := GetErrorClass(t.Context(), fmt.Errorf("[cdc] failed to pull records: %w", err))
+	assert.Equal(t, ErrorUnsupportedSchemaChange, errorClass)
+	assert.Equal(t, NotifyUser, errorClass.ErrorAction())
+	assert.Equal(t, ErrorInfo{
+		Source: ErrorSourceMySQL,
+		Code:   "UNSUPPORTED_SCHEMA_CHANGE",
+		AdditionalAttributes: map[AdditionalErrorAttributeKey]string{
+			ErrorAttributeKeyTable:  "yamanai.squushy_overtide",
+			ErrorAttributeKeyColumn: "gamily",
 		},
 	}, errInfo)
 }

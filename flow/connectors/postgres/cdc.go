@@ -29,6 +29,7 @@ import (
 
 	"github.com/PeerDB-io/peerdb/flow/alerting"
 	connmetadata "github.com/PeerDB-io/peerdb/flow/connectors/external_metadata"
+	"github.com/PeerDB-io/peerdb/flow/connectors/postgres/ddl"
 	"github.com/PeerDB-io/peerdb/flow/connectors/utils"
 	"github.com/PeerDB-io/peerdb/flow/connectors/utils/monitoring"
 	"github.com/PeerDB-io/peerdb/flow/generated/protos"
@@ -75,11 +76,17 @@ type PostgresCDCSource struct {
 	flowJobName                              string
 	fastProcessJsonColumns                   bool
 	handleInheritanceForNonPartitionedTables bool
+	sourceSchemaFromInheritanceChild         bool
 	originMetadataAsDestinationColumn        bool
 	internalVersion                          uint32
 	flags                                    []string
 	nativeJSONEnabled                        bool
 	replicateTruncate                        bool
+	warnedTypeChanges                        sync.Map
+
+	// replicateDDL: captured DDL messages drive schema changes, and RelationMessages only update
+	// the layout used to decode tuples
+	replicateDDL bool
 }
 
 type PostgresCDCConfig struct {
@@ -97,9 +104,12 @@ type PostgresCDCConfig struct {
 	FastProcessJsonColumns                   bool
 	HandleInheritanceForNonPartitionedTables bool
 	SourceSchemaAsDestinationColumn          bool
+	SourceSchemaFromInheritanceChild         bool
 	OriginMetaAsDestinationColumn            bool
 	InternalVersion                          uint32
 	ReplicateTruncate                        bool
+	// ReplicateDDL turns captured DDL messages into DDLRecords (see connectors/postgres/ddl)
+	ReplicateDDL bool
 }
 
 const clockOffsetTTL = time.Hour
@@ -195,8 +205,10 @@ func (c *PostgresConnector) NewPostgresCDCSource(ctx context.Context, cdcConfig 
 		hushWarnUnknownTableDetected:             make(map[uint32]struct{}),
 		jsonApi:                                  jsonApi,
 		flowJobName:                              cdcConfig.FlowJobName,
+		replicateDDL:                             cdcConfig.ReplicateDDL,
 		fastProcessJsonColumns:                   cdcConfig.FastProcessJsonColumns,
 		handleInheritanceForNonPartitionedTables: cdcConfig.HandleInheritanceForNonPartitionedTables,
+		sourceSchemaFromInheritanceChild:         cdcConfig.SourceSchemaFromInheritanceChild,
 		originMetadataAsDestinationColumn:        cdcConfig.OriginMetaAsDestinationColumn,
 		internalVersion:                          cdcConfig.InternalVersion,
 		flags:                                    cdcConfig.Flags,
@@ -205,10 +217,17 @@ func (c *PostgresConnector) NewPostgresCDCSource(ctx context.Context, cdcConfig 
 	}, nil
 }
 
-func (p *PostgresCDCSource) getSourceSchemaForDestinationColumn(relID uint32, tableName string) (string, error) {
+func (p *PostgresCDCSource) getSourceSchemaForDestinationColumn(
+	mappedRelID uint32, tableName string, relNamespace string,
+) (string, error) {
 	if p.schemaNameForRelID == nil {
 		return "", nil
-	} else if schema, ok := p.schemaNameForRelID[relID]; ok {
+	}
+	//  p.idToRelKindMap[mappedRelID] == 'r' ensures it's not a partitioned table
+	if p.sourceSchemaFromInheritanceChild && p.idToRelKindMap[mappedRelID] == 'r' {
+		return relNamespace, nil
+	}
+	if schema, ok := p.schemaNameForRelID[mappedRelID]; ok {
 		return schema, nil
 	}
 
@@ -216,7 +235,7 @@ func (p *PostgresCDCSource) getSourceSchemaForDestinationColumn(relID uint32, ta
 	if err != nil {
 		return "", err
 	}
-	p.schemaNameForRelID[relID] = schemaTable.Namespace
+	p.schemaNameForRelID[mappedRelID] = schemaTable.Namespace
 	return schemaTable.Namespace, nil
 }
 
@@ -421,7 +440,7 @@ func processTuple[Items model.Items](
 	}
 
 	if schemaName != "" {
-		processor.AddStringColumn(items, "_peerdb_source_schema", schemaName)
+		processor.AddStringColumn(items, sourceSchemaColumnName, schemaName)
 	}
 
 	if p.originMetadataAsDestinationColumn {
@@ -1036,6 +1055,11 @@ func PullCdcRecords[Items model.Items](
 							}
 						}
 
+					case *model.TruncateRecord[Items]:
+						if err := addRecordWithKey(model.TableWithPkey{}, rec); err != nil {
+							return err
+						}
+
 					case *model.RelationRecord[Items]:
 						tableSchemaDelta := r.TableSchemaDelta
 						if len(tableSchemaDelta.AddedColumns) > 0 || model.HasDestructiveChanges(tableSchemaDelta) ||
@@ -1044,6 +1068,13 @@ func PullCdcRecords[Items model.Items](
 								tableSchemaDelta.SrcTableName, tableSchemaDelta.AddedColumns, tableSchemaDelta.DroppedColumns,
 								tableSchemaDelta.RenamedColumns, tableSchemaDelta.ChangedColumns))
 							records.AddSchemaDelta(req.TableNameMapping, tableSchemaDelta)
+						}
+
+					case *model.DDLRecord[Items]:
+						// counted like a row, so the slot is never acknowledged past it before the
+						// destination has stored it
+						if err := addRecordWithKey(model.TableWithPkey{}, rec); err != nil {
+							return err
 						}
 
 					case *model.MessageRecord[Items]:
@@ -1177,12 +1208,18 @@ func processMessage[Items model.Items](
 
 		return processRelationMessage[Items](ctx, p, currentClientXlogPos, msg, mappedRelID)
 	case *pglogrepl.TruncateMessage:
-		return nil, processTruncateMessage(ctx, p, batch, xld.WALStart, msg)
+		if p.cdcDestinationType == protos.DBType_POSTGRES {
+			return processTruncateMessage[Items](p, xld.WALStart, msg), nil
+		}
+		return nil, processRawTableTruncateMessage(ctx, p, batch, xld.WALStart, msg)
 	case *pglogrepl.LogicalDecodingMessage:
 		logger.Debug("LogicalDecodingMessage",
 			slog.Bool("Transactional", msg.Transactional),
 			slog.String("Prefix", msg.Prefix),
 			slog.String("LSN", msg.LSN.String()))
+		if p.replicateDDL && msg.Transactional && msg.Prefix == ddl.MessagePrefix {
+			return processDDLMessage[Items](ctx, p, msg)
+		}
 		if !msg.Transactional {
 			batch.UpdateLatestCheckpointID(int64(msg.LSN))
 		}
@@ -1223,7 +1260,7 @@ func processInsertMessage[Items model.Items](
 		return nil, err
 	}
 
-	schemaName, err := p.getSourceSchemaForDestinationColumn(relID, tableName)
+	schemaName, err := p.getSourceSchemaForDestinationColumn(relID, tableName, rel.Namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -1280,7 +1317,7 @@ func processUpdateMessage[Items model.Items](
 		return nil, err
 	}
 
-	schemaName, err := p.getSourceSchemaForDestinationColumn(relID, tableName)
+	schemaName, err := p.getSourceSchemaForDestinationColumn(relID, tableName, rel.Namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -1303,11 +1340,13 @@ func processUpdateMessage[Items model.Items](
 	   Otherwise, _peerdb_unchanged_toast_columns is set correctly and we fallback to normal unchanged TOAST handling in normalize,
 	   but this doesn't work in connectors where we don't do unchanged TOAST handling in normalize.
 	*/
-	backfilledCols := newItems.UpdateIfNotExists(oldItems)
-	for _, col := range backfilledCols {
-		delete(unchangedToastColumns, col)
-		// we only use _peerdb_data anyway, remove for space optimization
-		oldItems.DeleteColName(col)
+	if msg.OldTupleType == pglogrepl.UpdateMessageTupleTypeOld {
+		backfilledCols := newItems.UpdateIfNotExists(oldItems)
+		for _, col := range backfilledCols {
+			delete(unchangedToastColumns, col)
+			// we only use _peerdb_data anyway, remove for space optimization
+			oldItems.DeleteColName(col)
+		}
 	}
 
 	return &model.UpdateRecord[Items]{
@@ -1318,6 +1357,43 @@ func processUpdateMessage[Items model.Items](
 		SourceTableName:       tableName,
 		UnchangedToastColumns: unchangedToastColumns,
 	}, nil
+}
+
+/*
+processTruncateMessage returns a TruncateRecord of the mirrored tables a TRUNCATE emptied, or nil when it emptied none.
+Only Postgres destinations apply TRUNCATE, so it's ignored for the others; the destination decides what to do with it.
+
+A message lists every table the statement truncated, including those it cascaded to. A partition or inheritance child
+is part of its parent's destination table, so truncating it is reported separately, unless the parent is truncated too.
+*/
+func processTruncateMessage[Items model.Items](
+	p *PostgresCDCSource,
+	lsn pglogrepl.LSN,
+	msg *pglogrepl.TruncateMessage,
+) model.Record[Items] {
+	if p.cdcDestinationType != protos.DBType_POSTGRES {
+		return nil
+	}
+	truncated := make(map[uint32]struct{}, len(msg.RelationIDs))
+	for _, relID := range msg.RelationIDs {
+		truncated[relID] = struct{}{}
+	}
+	record := &model.TruncateRecord[Items]{BaseRecord: p.baseRecord(lsn)}
+	for _, relID := range msg.RelationIDs {
+		if tableName, ok := p.srcTableIDNameMapping[relID]; ok {
+			record.DestinationTableNames = append(record.DestinationTableNames, p.tableNameMapping[tableName].Name)
+			continue
+		}
+		parentRelID := p.getParentRelIDIfPartitioned(relID)
+		parentName, parentMirrored := p.srcTableIDNameMapping[parentRelID]
+		if _, parentTruncated := truncated[parentRelID]; parentMirrored && !parentTruncated {
+			record.ChildOnlyDestinationTableNames = append(record.ChildOnlyDestinationTableNames, p.tableNameMapping[parentName].Name)
+		}
+	}
+	if len(record.DestinationTableNames) == 0 && len(record.ChildOnlyDestinationTableNames) == 0 {
+		return nil
+	}
+	return record
 }
 
 // processDeleteMessage processes a delete message and returns a DeleteRecord
@@ -1343,7 +1419,7 @@ func processDeleteMessage[Items model.Items](
 		return nil, err
 	}
 
-	schemaName, err := p.getSourceSchemaForDestinationColumn(relID, tableName)
+	schemaName, err := p.getSourceSchemaForDestinationColumn(relID, tableName, rel.Namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -1383,6 +1459,13 @@ func processRelationMessage[Items model.Items](
 	customTypeMapping, err := p.fetchCustomTypeMapping(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	// With DDL replication the captured DDL messages, which precede this RelationMessage in the
+	// stream, describe the change completely; the RelationMessage only gives the new tuple layout.
+	if p.replicateDDL {
+		p.relationMessageMapping[currRel.RelationID] = currRel
+		return nil, nil
 	}
 
 	// retrieve current TableSchema for table changed, mapping uses dst table name as key, need to translate source name
@@ -1538,10 +1621,15 @@ func processRelationMessage[Items model.Items](
 	}
 
 	addedColumnNames := make([]string, 0)
-	addedColumnTypeOIDs := make([]uint32, 0, len(currRel.Columns))
+	addedColumnTypeOIDs := make([]uint32, 0)
+	// json[]/jsonb[] columns, domains included, whose missing value the catalog also reads element by element
+	var addedJSONArrayColumnNames []string
 	for _, column := range currRel.Columns {
 		if shouldAddColumn(column.Name) {
 			addedColumnNames = append(addedColumnNames, column.Name)
+			if qkind := types.QValueKind(currRelMap[column.Name]); qkind == types.QValueKindArrayJSON || qkind == types.QValueKindArrayJSONB {
+				addedJSONArrayColumnNames = append(addedJSONArrayColumnNames, column.Name)
+			}
 		}
 		// retyped columns need their type's schema too
 		addedColumnTypeOIDs = append(addedColumnTypeOIDs, column.DataType)
@@ -1557,7 +1645,7 @@ func processRelationMessage[Items model.Items](
 	// missing value before a delayed CDC reader observes this relation message.
 	// Read from the mirrored table (the parent, for an inheritance child): a column only some children have finds
 	// no row there and is added as nullable without a default, which fits a destination every child writes to.
-	addedColumnCatalogInfo, err := p.fetchAddedColumnCatalogInfo(ctx, mappedRelID, addedColumnNames)
+	addedColumnCatalogInfo, err := p.fetchAddedColumnCatalogInfo(ctx, mappedRelID, addedColumnNames, addedJSONArrayColumnNames)
 	if err != nil {
 		return nil, err
 	}
@@ -1606,9 +1694,11 @@ func processRelationMessage[Items model.Items](
 			// destinations on the PG type system splice the column type in verbatim, so a literal
 			// rendered for a QValueKind would not fit their DDL
 			if missingValue != nil && prevSchema.System == protos.TypeSystem_Q {
-				destinationType := model.ExplicitDestinationType(currRelDstInfo.Columns, column.Name)
-				wrapJSON := qvalue.ShouldWrapNonObjectJSON(p.flags, p.internalVersion, p.nativeJSONEnabled, destinationType)
-				if literal, ok := defaultExprFromPostgresMissingValue(*missingValue, qkind, wrapJSON); ok {
+				wrapJSON := shouldWrapJSONColumn(column.DataType, column.Name, customTypeMapping,
+					p.flags, p.internalVersion, p.nativeJSONEnabled, currRelDstInfo.Columns)
+				// the destination adds a json[] column as Array(Nullable(JSON)) under the nullable setting
+				if literal, ok := defaultExprFromPostgresMissingValue(*missingValue, qkind, wrapJSON,
+					schemaDelta.NullableEnabled, catalogInfo.missingNullElements); ok {
 					defaultExpr = &literal
 				}
 			}
@@ -1727,26 +1817,31 @@ type addedColumnCatalogInfo struct {
 	// ADD COLUMN. nil means either there is no missing value or that value is SQL NULL.
 	missingValue *string
 	// missingJSON is the same value as JSON text, which keeps a top-level JSON string quoted and a JSON
-	// null distinct from SQL NULL; only meaningful for json/jsonb columns.
+	// null distinct from SQL NULL; only meaningful for json/jsonb and json[]/jsonb[] columns.
 	missingJSON *string
-	hasMissing  bool
-	notNull     bool
+	// missingNullElements marks the SQL NULL elements of a json[]/jsonb[] missing value, which missingJSON
+	// renders as JSON null just like a 'null' element.
+	missingNullElements []bool
+	hasMissing          bool
+	notNull             bool
 }
 
 // missingValueFor returns the stored missing value in the form defaultExprFromPostgresMissingValue
 // expects for a column of kind qkind.
 func (info addedColumnCatalogInfo) missingValueFor(qkind types.QValueKind) *string {
-	if qkind == types.QValueKindJSON || qkind == types.QValueKindJSONB {
+	switch qkind {
+	case types.QValueKindJSON, types.QValueKindJSONB, types.QValueKindArrayJSON, types.QValueKindArrayJSONB:
 		return info.missingJSON
+	default:
+		return info.missingValue
 	}
-	return info.missingValue
 }
 
 // fetchAddedColumnCatalogInfo reads nullability and the value PostgreSQL uses for rows that predate
 // the named columns. pg_attrdef is deliberately not used: it describes the current default for new
 // rows, which can differ from the value stored in pg_attribute.attmissingval for existing rows.
 func (c *PostgresConnector) fetchAddedColumnCatalogInfo(
-	ctx context.Context, relID uint32, columnNames []string,
+	ctx context.Context, relID uint32, columnNames []string, jsonArrayColumnNames []string,
 ) (map[string]addedColumnCatalogInfo, error) {
 	if len(columnNames) == 0 {
 		return nil, nil
@@ -1757,12 +1852,14 @@ func (c *PostgresConnector) fetchAddedColumnCatalogInfo(
 	// that element without having to parse PostgreSQL's array text format. ->> preserves an empty
 	// string while returning SQL NULL for a missing value of NULL. -> keeps the element as JSON text,
 	// which is what a json/jsonb column needs.
+	// to_json renders SQL NULL and 'null' elements alike; the last column reads the elements as text[], which keeps them apart.
 	rows, err := c.conn.Query(ctx, `SELECT a.attname, a.attnotnull, a.atthasmissing,
 		CASE WHEN a.atthasmissing THEN pg_catalog.to_json(a.attmissingval)->>0 END,
-		CASE WHEN a.atthasmissing THEN (pg_catalog.to_json(a.attmissingval)->0)::text END
+		CASE WHEN a.atthasmissing THEN (pg_catalog.to_json(a.attmissingval)->0)::text END,
+		CASE WHEN a.atthasmissing AND a.attname = ANY($3) THEN ((a.attmissingval::text::text[])[1])::text[] END
 		FROM pg_catalog.pg_attribute a
 		WHERE a.attrelid = $1 AND a.attname = ANY($2) AND a.attnum > 0 AND NOT a.attisdropped`,
-		relID, columnNames)
+		relID, columnNames, jsonArrayColumnNames)
 	if err != nil {
 		return nil, fmt.Errorf("error looking up added column info for schema change: %w", err)
 	}
@@ -1772,8 +1869,16 @@ func (c *PostgresConnector) fetchAddedColumnCatalogInfo(
 	var notNull bool
 	var hasMissing bool
 	var missingValue, missingJSON pgtype.Text
-	if _, err := pgx.ForEachRow(rows, []any{&name, &notNull, &hasMissing, &missingValue, &missingJSON}, func() error {
+	var missingElements pgtype.Array[*string]
+	if _, err := pgx.ForEachRow(rows, []any{&name, &notNull, &hasMissing, &missingValue, &missingJSON, &missingElements}, func() error {
 		info := addedColumnCatalogInfo{hasMissing: hasMissing, notNull: notNull}
+		// only the elements of a one-dimensional value line up with the top-level elements of missingJSON
+		if len(missingElements.Dims) == 1 {
+			info.missingNullElements = make([]bool, len(missingElements.Elements))
+			for i, elem := range missingElements.Elements {
+				info.missingNullElements[i] = elem == nil
+			}
+		}
 		if missingValue.Valid {
 			value := missingValue.String
 			info.missingValue = &value
@@ -1796,7 +1901,10 @@ var pgNumericLiteralRegex = regexp.MustCompile(`^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+
 // defaultExprFromPostgresMissingValue renders the value PostgreSQL stored in attmissingval as a SQL
 // literal that destinations can splice into DDL verbatim. Only types whose text form carries over are
 // translated; everything else is declined, leaving the destination column without a default.
-func defaultExprFromPostgresMissingValue(value string, qkind types.QValueKind, wrapNonObjectJSON bool) (string, bool) {
+// For json[]/jsonb[], nullableEnabled says the column is Array(Nullable(JSON)), and nullElements marks the SQL NULL elements.
+func defaultExprFromPostgresMissingValue(
+	value string, qkind types.QValueKind, wrapNonObjectJSON bool, nullableEnabled bool, nullElements []bool,
+) (string, bool) {
 	switch qkind {
 	case types.QValueKindBoolean:
 		if value != "true" && value != "false" {
@@ -1844,6 +1952,29 @@ func defaultExprFromPostgresMissingValue(value string, qkind types.QValueKind, w
 			value = qvalue.WrapNonObjectJSON(value)
 		}
 		return quoteDefaultLiteral(value), true
+
+	case types.QValueKindArrayJSON, types.QValueKindArrayJSONB:
+		// Array(JSON) only: wrap each element and parse with JSONExtract, ClickHouse does not cast a string
+		// literal to Array(JSON). A NULL element looks like a JSON null in to_json, so it lands as {}, except in
+		// Array(Nullable(JSON)), where an element nullElements marks as SQL NULL stays NULL as it does for synced rows.
+		if !wrapNonObjectJSON {
+			return "", false
+		}
+		var elems []json.RawMessage
+		if err := json.Unmarshal([]byte(value), &elems); err != nil {
+			return "", false
+		}
+		arrayType := qvalue.ClickHouseArrayJSONType(nullableEnabled)
+		wrapped := make([]string, len(elems))
+		for i, elem := range elems {
+			if nullableEnabled && i < len(nullElements) && nullElements[i] {
+				wrapped[i] = "null"
+			} else {
+				wrapped[i] = qvalue.WrapNonObjectJSON(string(elem))
+			}
+		}
+		return fmt.Sprintf("JSONExtract(%s, '%s')",
+			quoteDefaultLiteral("["+strings.Join(wrapped, ",")+"]"), arrayType), true
 
 	case types.QValueKindString, types.QValueKindEnum, types.QValueKindQChar, types.QValueKindUUID,
 		types.QValueKindINET, types.QValueKindCIDR, types.QValueKindMacaddr, types.QValueKindDate:
@@ -1946,7 +2077,9 @@ func (p *PostgresCDCSource) checkIfUnknownTableInherits(ctx context.Context,
 	return relID, p.idToRelKindMap[relID], nil
 }
 
-func processTruncateMessage[Items model.Items](
+// processRawTableTruncateMessage adds a TruncateRecord per mirrored table, for destinations that apply TRUNCATE
+// through their raw table.
+func processRawTableTruncateMessage[Items model.Items](
 	ctx context.Context,
 	p *PostgresCDCSource,
 	batch *model.CDCStream[Items],
@@ -1980,9 +2113,8 @@ func processTruncateMessage[Items model.Items](
 		logger.Info("Detected TRUNCATE", slog.String("table", srcTableName), slog.String("destination", dstInfo.Name))
 		p.alerter.LogFlowInfo(ctx, p.flowJobName, "schema change: TRUNCATE of "+srcTableName+" replicated")
 		if err := batch.AddRecord(ctx, &model.TruncateRecord[Items]{
-			BaseRecord:           p.baseRecord(lsn),
-			SourceTableName:      srcTableName,
-			DestinationTableName: dstInfo.Name,
+			BaseRecord:            p.baseRecord(lsn),
+			DestinationTableNames: []string{dstInfo.Name},
 		}); err != nil {
 			return err
 		}
