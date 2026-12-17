@@ -51,6 +51,14 @@ const (
 	// Postgres: the elements of json[]/jsonb[] values going into a ClickHouse Array(JSON) or Array(Nullable(JSON))
 	// column (an explicit destination type) are wrapped like json values, as the JSON type only takes objects
 	InternalVersion_WrapJSONArrayElements
+	// MariaDB: type a LONGTEXT column that carries a json_valid check as JSON, which is how MariaDB
+	// stores a column declared JSON; older mirrors keep typing it as a string
+	InternalVersion_MariaDBJSONColumns
+	// Postgres: json[]/jsonb[] land in Array(JSON) instead of String with PEERDB_CLICKHOUSE_ENABLE_JSON
+	InternalVersion_JSONArrayAsArrayJSON
+	// Postgres to Postgres (PG type system): TRUNCATE on the source truncates the destination tables;
+	// older mirrors ignore it, as before
+	InternalVersion_PostgresTruncate
 
 	TotalNumberOfInternalVersions
 	InternalVersion_Latest = TotalNumberOfInternalVersions - 1
@@ -73,6 +81,7 @@ const (
 
 	// Queries
 	CDCFlowStateQuery  = "q-cdc-flow-state"
+	CDCFlowConfigQuery = "q-cdc-flow-config"
 	QRepFlowStateQuery = "q-qrep-flow-state"
 )
 

@@ -120,6 +120,8 @@ type PullRecordsRequest[T Items] struct {
 	IdleTimeout time.Duration
 	// ReplicateTruncate makes the source emit TruncateRecords, for destinations that apply them
 	ReplicateTruncate bool
+	// ReplicateDDL turns captured DDL messages into DDLRecords; Postgres sources only.
+	ReplicateDDL bool
 }
 
 // PullTableRecordsRequest is one table's pull request in the query-based CDC
@@ -215,8 +217,11 @@ type NormalizeQueryCDCRequest struct {
 
 type ToJSONOptions struct {
 	UnnestColumns        map[string]struct{}
-	HStoreAsJSON         bool
 	ClearValuesOverBytes int // 0 means preserve values
+	HStoreAsJSON         bool
+	// NilBytesAsEmpty writes a QValueBytes with a nil Val as an empty value instead of null (a NULL arrives as
+	// QValueNull, so nil there is an empty value)
+	NilBytesAsEmpty bool
 }
 
 func NewToJSONOptions(unnestCols []string, hstoreAsJSON bool) ToJSONOptions {
@@ -280,6 +285,9 @@ type SyncRecordsRequest[T Items] struct {
 	SyncBatchID   int64
 	Version       uint32
 	Flags         []string
+	SourceType    protos.DBType
+	// ReplicateDDL: the stream can contain DDLRecords; Postgres destinations only.
+	ReplicateDDL bool
 }
 type NormalizeRecordsRequest struct {
 	Env                    map[string]string
@@ -291,6 +299,9 @@ type NormalizeRecordsRequest struct {
 	TableMappings          []*protos.TableMapping
 	SyncBatchID            int64
 	Version                uint32
+	SourceType             protos.DBType
+	// ReplicateDDL: apply the DDL synced with each batch; Postgres destinations only.
+	ReplicateDDL bool
 }
 
 //nolint:govet // no need to save on fieldalignment
@@ -308,6 +319,9 @@ type SyncResponse struct {
 }
 
 type NormalizeResponse struct {
+	// DDLNotices are replicated DDL that was applied but needs an operator (for example a table
+	// rewrite whose recomputed values are not replicated); the caller pages with them.
+	DDLNotices   []error
 	StartBatchID int64
 	EndBatchID   int64
 }

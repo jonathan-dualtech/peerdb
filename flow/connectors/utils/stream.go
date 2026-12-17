@@ -90,6 +90,7 @@ func recordToQRecordOrError(
 	numericTruncator model.StreamNumericTruncator,
 ) ([]types.QValue, error) {
 	var entries [8]types.QValue
+	destinationTableName := record.GetDestinationTableName()
 	jsonOpts := rawTableJSONOptions(targetDWH)
 	switch typedRecord := record.(type) {
 	case *model.InsertRecord[model.RecordItems]:
@@ -140,9 +141,11 @@ func recordToQRecordOrError(
 		return nil, nil
 
 	case *model.TruncateRecord[model.RecordItems]:
-		if targetDWH != protos.DBType_CLICKHOUSE {
+		// the Postgres source adds one record per table for raw-table destinations
+		if targetDWH != protos.DBType_CLICKHOUSE || len(typedRecord.DestinationTableNames) != 1 {
 			return nil, nil
 		}
+		destinationTableName = typedRecord.DestinationTableNames[0]
 		// a marker row: ClickHouse normalize removes destination rows older than its timestamp
 		entries[3] = types.QValueString{Val: "{}"}
 		entries[4] = types.QValueInt64{Val: RawRecordTypeTruncate}
@@ -155,7 +158,7 @@ func recordToQRecordOrError(
 
 	entries[0] = types.QValueUUID{Val: uuid.New()}
 	entries[1] = types.QValueInt64{Val: time.Now().UnixNano()}
-	entries[2] = types.QValueString{Val: record.GetDestinationTableName()}
+	entries[2] = types.QValueString{Val: destinationTableName}
 	entries[6] = types.QValueInt64{Val: batchID}
 
 	return entries[:], nil

@@ -215,12 +215,6 @@ func processCDCFlowConfigUpdate(
 		}
 	}
 
-	// SyncFlow normalizes with cfg.TableMappings, so carry over the tables added, removed or resynced above
-	cfg.TableMappings = make([]*protos.TableMapping, 0, len(state.SyncFlowOptions.TableMappings))
-	for _, tableMapping := range state.SyncFlowOptions.TableMappings {
-		cfg.TableMappings = append(cfg.TableMappings, proto.CloneOf(tableMapping))
-	}
-
 	telemetry.LogActivityUpdateFlowConfig(context.Background(), cfg.FlowJobName, oldValues, flowConfigUpdate)
 	syncStateToConfigProtoInCatalog(ctx, cfg, state)
 	if stayPaused {
@@ -289,6 +283,37 @@ func processResync(
 		SkipDestinationDrop:   req.SkipDestinationDrop,
 		Resync:                true,
 	}
+}
+
+// dropRequested reports whether a terminate or resync was handled, so the run continues as DropFlowWorkflow.
+func dropRequested(state *cdc_state.CDCFlowWorkflowState) bool {
+	return state.ActiveSignal == model.TerminateSignal || state.ActiveSignal == model.ResyncSignal
+}
+
+// dropAfterConfigUpdate is dropRequested for loops whose state changes go through handleFlowSignalStateChange.
+// That handler defers the catalog sync of a resync, so it is done here, with the final state.
+func dropAfterConfigUpdate(
+	ctx workflow.Context,
+	cfg *protos.FlowConnectionConfigsCore,
+	state *cdc_state.CDCFlowWorkflowState,
+) bool {
+	if !dropRequested(state) {
+		return false
+	}
+	if state.ActiveSignal == model.ResyncSignal {
+		state.DropFlowInput.FlowConnectionConfigs = syncStateToConfigProtoInCatalog(ctx, cfg, state)
+	}
+	return true
+}
+
+// terminateIfCancelled marks the mirror TERMINATED once the workflow is cancelled and returns the cancellation.
+func terminateIfCancelled(ctx workflow.Context, logger log.Logger, state *cdc_state.CDCFlowWorkflowState) error {
+	err := ctx.Err()
+	if err != nil {
+		logger.Info("mirror canceled", slog.Any("error", err))
+		state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_TERMINATED)
+	}
+	return err
 }
 
 func handleFlowSignalStateChange(
@@ -429,11 +454,7 @@ func processTableAdditions(
 
 	for res == nil {
 		addTablesSelector.Select(ctx)
-		if state.ActiveSignal == model.TerminateSignal || state.ActiveSignal == model.ResyncSignal {
-			if state.ActiveSignal == model.ResyncSignal {
-				resyncCfg := syncStateToConfigProtoInCatalog(ctx, cfg, state)
-				state.DropFlowInput.FlowConnectionConfigs = resyncCfg
-			}
+		if dropAfterConfigUpdate(ctx, cfg, state) {
 			return nextRunDrop, nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -539,11 +560,7 @@ func processTableResyncs(
 
 	for result == nil {
 		selector.Select(ctx)
-		if state.ActiveSignal == model.TerminateSignal || state.ActiveSignal == model.ResyncSignal {
-			if state.ActiveSignal == model.ResyncSignal {
-				resyncCfg := syncStateToConfigProtoInCatalog(ctx, cfg, state)
-				state.DropFlowInput.FlowConnectionConfigs = resyncCfg
-			}
+		if dropAfterConfigUpdate(ctx, cfg, state) {
 			return nextRunDrop, nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -764,11 +781,7 @@ func processTableRemovals(
 
 	for !done {
 		removeTablesSelector.Select(ctx)
-		if state.ActiveSignal == model.TerminateSignal || state.ActiveSignal == model.ResyncSignal {
-			if state.ActiveSignal == model.ResyncSignal {
-				resyncCfg := syncStateToConfigProtoInCatalog(ctx, cfg, state)
-				state.DropFlowInput.FlowConnectionConfigs = resyncCfg
-			}
+		if dropAfterConfigUpdate(ctx, cfg, state) {
 			return nextRunDrop, nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -825,9 +838,23 @@ func handlePaused(
 	selector.AddReceive(ctx.Done(), func(_ workflow.ReceiveChannel, _ bool) {})
 	flowSignalChan.AddToSelector(selector, func(val model.CDCFlowSignal, _ bool) {
 		state.ActiveSignal = model.FlowSignalHandler(state.ActiveSignal, val, logger)
+		// a pause signal while draining cancels the drain and pauses the mirror
+		if val == model.PauseSignal && state.CurrentFlowStatus == protos.FlowStatus_STATUS_DRAINING {
+			state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_PAUSING)
+		}
 	})
+	// This adds the callback on signals received while in pause flow.
+	// These callbacks are part of the temporal flow execution line and therefore
+	// should be deterministic (only depend on the events flow and run code that generates
+	// the same events for the same inputs) too.
 	flowSignalStateChangeChan.AddToSelector(selector, func(val *protos.FlowStateChangeRequest, _ bool) {
 		switch val.RequestedFlowState {
+		case protos.FlowStatus_STATUS_PAUSED:
+			// A drain request that arrives while already draining (runDrain uses this selector too)
+			// is ignored.
+			if val.Drain && state.CurrentFlowStatus == protos.FlowStatus_STATUS_PAUSED {
+				state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_DRAINING)
+			}
 		case protos.FlowStatus_STATUS_TERMINATING:
 			processTerminate(ctx, cfg, state, val)
 		case protos.FlowStatus_STATUS_RESYNC:
@@ -836,20 +863,35 @@ func handlePaused(
 	})
 	addCdcPropertiesSignalListener(ctx, logger, selector, state)
 	startTime := workflow.Now(ctx)
-	state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_PAUSED)
+	if state.CurrentFlowStatus != protos.FlowStatus_STATUS_DRAINING {
+		state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_PAUSED)
+	}
 
 	for state.ActiveSignal == model.PauseSignal {
-		// only place we block on receive, so signal processing is immediate
-		for state.ActiveSignal == model.PauseSignal && state.FlowConfigUpdate == nil && ctx.Err() == nil {
+		// Drain first when asked to: either the mirror arrived here already DRAINING (drain requested
+		// while running) or a drain request ended the wait below (drain requested while paused).
+		if state.CurrentFlowStatus == protos.FlowStatus_STATUS_DRAINING {
+			if next, stop, err := runDrain(ctx, logger, cfg, state, selector); stop {
+				return next, err
+			}
+			state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_PAUSED)
+		}
+
+		// Regular pause: block until a signal arrives. A drain request (status DRAINING) also ends
+		// the wait; the drain then runs at the top of this loop and the flow comes back here.
+		for state.ActiveSignal == model.PauseSignal && state.FlowConfigUpdate == nil &&
+			state.CurrentFlowStatus != protos.FlowStatus_STATUS_DRAINING && ctx.Err() == nil {
 			logger.Info(fmt.Sprintf("mirror has been paused for %s", time.Since(startTime).Round(time.Second)))
 			selector.Select(ctx)
 		}
-		if err := ctx.Err(); err != nil {
-			state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_TERMINATED)
+		if err := terminateIfCancelled(ctx, logger, state); err != nil {
 			return nextRunNone, err
 		}
-		if state.ActiveSignal == model.TerminateSignal || state.ActiveSignal == model.ResyncSignal {
+		if dropRequested(state) {
 			return nextRunDrop, nil
+		}
+		if state.CurrentFlowStatus == protos.FlowStatus_STATUS_DRAINING {
+			continue
 		}
 
 		if state.FlowConfigUpdate != nil {
@@ -876,6 +918,62 @@ func handlePaused(
 	return nextRunCDC, nil
 }
 
+// runDrain runs the DrainActivity activity and waits on the pause selector until it completes or a
+// signal interrupts it. The bool reports that handlePaused must return the nextRun and error;
+// otherwise the mirror stays paused, either because the drain completed or because a plain pause
+// cancelled it.
+func runDrain(
+	ctx workflow.Context,
+	logger log.Logger,
+	cfg *protos.FlowConnectionConfigsCore,
+	state *cdc_state.CDCFlowWorkflowState,
+	selector workflow.Selector,
+) (nextRun, bool, error) {
+	drainCtx, cancelDrain := workflow.WithCancel(workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		// Virtually infinite draining time (1 year)
+		StartToCloseTimeout: 365 * 24 * time.Hour,
+		HeartbeatTimeout:    time.Minute,
+		WaitForCancellation: true,
+	}))
+	defer cancelDrain()
+	// SyncFlowOptions carries the current table mappings, including tables added after creation.
+	future := workflow.ExecuteActivity(drainCtx, flowable.DrainActivity, cfg, state.SyncFlowOptions)
+	// Registered only so the selector wakes when the drain finishes.
+	selector.AddFuture(future, func(workflow.Future) {})
+	for !future.IsReady() && state.ActiveSignal == model.PauseSignal &&
+		state.CurrentFlowStatus == protos.FlowStatus_STATUS_DRAINING && ctx.Err() == nil {
+		selector.Select(ctx)
+	}
+	if state.ActiveSignal != model.PauseSignal || state.CurrentFlowStatus != protos.FlowStatus_STATUS_DRAINING || ctx.Err() != nil {
+		// interrupted: stop the activity and wait for it to end
+		cancelDrain()
+		_ = future.Get(ctx, nil)
+		// Signals that arrived during that wait would be dropped by ContinueAsNew.
+		for ctx.Err() == nil && selector.HasPending() {
+			selector.Select(ctx)
+		}
+		if err := ctx.Err(); err != nil {
+			return nextRunNone, true, err
+		}
+		if dropRequested(state) {
+			return nextRunDrop, true, nil
+		}
+		if state.ActiveSignal != model.PauseSignal {
+			// resumed while draining
+			state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_RUNNING)
+			return nextRunCDC, true, nil
+		}
+		// a plain pause cancelled the drain (status PAUSING): stay paused
+		return nextRunNone, false, nil
+	}
+	// does not block: the loop above only ends here once the future is ready
+	if drainErr := future.Get(ctx, nil); drainErr != nil {
+		state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_FAILED)
+		return nextRunNone, true, drainErr
+	}
+	return nextRunNone, false, nil
+}
+
 func fetchMetadata(
 	ctx workflow.Context,
 	logger log.Logger,
@@ -883,8 +981,7 @@ func fetchMetadata(
 	state *cdc_state.CDCFlowWorkflowState,
 ) (workflow.Context, error) {
 	for {
-		if err := ctx.Err(); err != nil {
-			state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_TERMINATED)
+		if err := terminateIfCancelled(ctx, logger, state); err != nil {
 			return ctx, err
 		}
 
@@ -923,6 +1020,16 @@ func startSetupAndSnapshot(
 	originalTableMappings := make([]*protos.TableMapping, 0, len(cfg.TableMappings))
 	for _, tableMapping := range cfg.TableMappings {
 		originalTableMappings = append(originalTableMappings, proto.CloneOf(tableMapping))
+	}
+	// checked after every Select: a terminate or resync hands over to DropFlowWorkflow before a cancellation is looked at
+	interrupted := func() (nextRun, bool, error) {
+		if dropRequested(state) {
+			return nextRunDrop, true, nil
+		}
+		if err := terminateIfCancelled(ctx, logger, state); err != nil {
+			return nextRunNone, true, err
+		}
+		return nextRunNone, false, nil
 	}
 	// if resync is true, alter the table name schema mapping to temporarily add
 	// a suffix to the table names.
@@ -976,12 +1083,8 @@ func startSetupAndSnapshot(
 
 	for setupFlowOutput == nil {
 		setupSnapshotSelector.Select(ctx)
-		if state.ActiveSignal == model.TerminateSignal || state.ActiveSignal == model.ResyncSignal {
-			return nextRunDrop, nil
-		}
-		if err := ctx.Err(); err != nil {
-			state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_TERMINATED)
-			return nextRunNone, err
+		if next, stop, err := interrupted(); stop {
+			return next, err
 		}
 		if setupFlowError != nil {
 			state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_FAILED)
@@ -1021,12 +1124,8 @@ func startSetupAndSnapshot(
 
 	for !snapshotDone {
 		setupSnapshotSelector.Select(ctx)
-		if state.ActiveSignal == model.TerminateSignal || state.ActiveSignal == model.ResyncSignal {
-			return nextRunDrop, nil
-		}
-		if err := ctx.Err(); err != nil {
-			state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_TERMINATED)
-			return nextRunNone, err
+		if next, stop, err := interrupted(); stop {
+			return next, err
 		}
 		if snapshotError != nil {
 			state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_FAILED)
@@ -1066,8 +1165,7 @@ func startSetupAndSnapshot(
 		if parent := workflow.GetInfo(ctx).ParentWorkflowExecution; parent != nil && cfg.InitialSnapshotOnly {
 			if err := model.TableResyncSwapStartedSignal.SignalExternalWorkflow(ctx, parent.ID, "", struct{}{}).
 				Get(ctx, nil); err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_TERMINATED)
+				if ctxErr := terminateIfCancelled(ctx, logger, state); ctxErr != nil {
 					return nextRunNone, ctxErr
 				}
 				state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_FAILED)
@@ -1097,18 +1195,23 @@ func startSetupAndSnapshot(
 		})
 		for !renameTablesDone {
 			setupSnapshotSelector.Select(ctx)
-			if state.ActiveSignal == model.TerminateSignal || state.ActiveSignal == model.ResyncSignal {
-				return nextRunDrop, nil
-			}
-			if err := ctx.Err(); err != nil {
-				state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_TERMINATED)
-				return nextRunNone, err
+			if next, stop, err := interrupted(); stop {
+				return next, err
 			}
 			if renameTablesError != nil {
 				state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_FAILED)
 				return nextRunNone, renameTablesError
 			}
 		}
+	}
+
+	// A state change can arrive in the same workflow task that completed the last step. Drain it,
+	// otherwise ContinueAsNew drops it and a terminate or resync request is silently lost.
+	for ctx.Err() == nil && setupSnapshotSelector.HasPending() {
+		setupSnapshotSelector.Select(ctx)
+	}
+	if next, stop, err := interrupted(); stop {
+		return next, err
 	}
 
 	// if initial_copy_only is opted for, we end the flow here.
@@ -1135,6 +1238,7 @@ func startCDC(
 	var finishedError bool
 	syncCtx, cancelSync := workflow.WithCancel(workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: 365 * 24 * time.Hour,
+		// SyncFlow heartbeats every 19s (syncFlowHeartbeatInterval); 1m tolerates two missed heartbeats plus slack.
 		HeartbeatTimeout:    time.Minute,
 		WaitForCancellation: true,
 		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
@@ -1193,6 +1297,12 @@ func startCDC(
 	flowSignalStateChangeChan.AddToSelector(mainLoopSelector, func(val *protos.FlowStateChangeRequest, _ bool) {
 		finished = true
 		switch val.RequestedFlowState {
+		case protos.FlowStatus_STATUS_PAUSED:
+			if !val.Drain {
+				break
+			}
+			state.ActiveSignal = model.FlowSignalHandler(state.ActiveSignal, model.PauseSignal, logger)
+			state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_DRAINING)
 		case protos.FlowStatus_STATUS_TERMINATING:
 			processTerminate(ctx, cfg, state, val)
 		case protos.FlowStatus_STATUS_RESYNC:
@@ -1208,9 +1318,7 @@ func startCDC(
 		for ctx.Err() == nil && mainLoopSelector.HasPending() {
 			mainLoopSelector.Select(ctx)
 		}
-		if err := ctx.Err(); err != nil {
-			logger.Info("mirror canceled", slog.Any("error", err))
-			state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_TERMINATED)
+		if err := terminateIfCancelled(ctx, logger, state); err != nil {
 			return nextRunNone, err
 		}
 
@@ -1227,9 +1335,7 @@ func startCDC(
 				mainLoopSelector.Select(ctx)
 			}
 
-			if err := ctx.Err(); err != nil {
-				logger.Info("mirror canceled", slog.Any("error", err))
-				state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_TERMINATED)
+			if err := terminateIfCancelled(ctx, logger, state); err != nil {
 				return nextRunNone, err
 			}
 
@@ -1239,8 +1345,11 @@ func startCDC(
 				state.ErrorCount = 0
 			}
 
-			if state.ActiveSignal == model.TerminateSignal || state.ActiveSignal == model.ResyncSignal {
+			if dropRequested(state) {
 				return nextRunDrop, nil
+			}
+			if state.ActiveSignal == model.NoopSignal && state.CurrentFlowStatus == protos.FlowStatus_STATUS_DRAINING {
+				state.UpdateStatus(ctx, logger, protos.FlowStatus_STATUS_RUNNING)
 			}
 			return nextRunCDC, nil
 		}
@@ -1267,6 +1376,11 @@ func CDCFlowWorkflow(
 		return *state, nil
 	}); err != nil {
 		return state, fmt.Errorf("failed to set `%s` query handler: %w", shared.CDCFlowStateQuery, err)
+	}
+	if err := workflow.SetQueryHandler(ctx, shared.CDCFlowConfigQuery, func() (*protos.FlowConnectionConfigsCore, error) {
+		return cfg, nil
+	}); err != nil {
+		return state, fmt.Errorf("failed to set `%s` query handler: %w", shared.CDCFlowConfigQuery, err)
 	}
 
 	// completion from a snapshot-only mirror, we are done

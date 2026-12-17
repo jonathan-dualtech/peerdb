@@ -4,8 +4,10 @@ import { TableMapRow } from '@/app/dto/MirrorsDTO';
 import { notifyErr } from '@/app/utils/notify';
 import ThemedToastContainer from '@/components/ThemedToastContainer';
 import {
+  bigQueryReplicationMethodFromJSON,
   CDCFlowConfigUpdate,
   FlowStatus,
+  QueryCdcConfig,
   TableMapping,
 } from '@/grpc_generated/flow';
 import {
@@ -116,9 +118,48 @@ function configFromState(res: MirrorStatusResponse): CDCFlowConfigUpdate {
       res.cdcStatus?.config?.snapshotNumTablesInParallel ||
       defaultSnapshotNumTablesInParallel,
     skipInitialSnapshotForTableAdditions: false,
-    queryCdc: undefined,
+    resyncTables: [],
+    destinationName: '',
+    // undefined leaves query CDC settings untouched (and is a no-op for mirrors without query CDC)
+    queryCdc: res.cdcStatus?.config?.bigqueryCdcConfig
+      ? {
+          pullSyncParallelism:
+            res.cdcStatus.config.bigqueryCdcConfig.queryCdc
+              ?.pullSyncParallelism ?? 0,
+          safetyLagSeconds:
+            res.cdcStatus.config.bigqueryCdcConfig.queryCdc?.safetyLagSeconds ??
+            0,
+          maxQueryWindowSeconds:
+            res.cdcStatus.config.bigqueryCdcConfig.queryCdc
+              ?.maxQueryWindowSeconds ?? 0,
+          syncCron:
+            res.cdcStatus.config.bigqueryCdcConfig.queryCdc?.syncCron ?? '',
+        }
+      : undefined,
   };
 }
+
+const queryCdcFields: {
+  label: string;
+  key: Exclude<keyof QueryCdcConfig, 'syncCron'>;
+  tips: string;
+}[] = [
+  {
+    label: 'Pull Sync Parallelism',
+    key: 'pullSyncParallelism',
+    tips: 'Tables queried and staged at once. 0 uses the default.',
+  },
+  {
+    label: 'Safety Lag (Seconds)',
+    key: 'safetyLagSeconds',
+    tips: 'How far behind the source clock each poll window ends. 0 uses the default.',
+  },
+  {
+    label: 'Max Query Window (Seconds)',
+    key: 'maxQueryWindowSeconds',
+    tips: 'Longest time span of one poll query. 0 uses the default.',
+  },
+];
 
 export default function EditMirror({
   mirrorId,
@@ -205,6 +246,7 @@ export default function EditMirror({
         }
       }
       const req: FlowStateChangeRequest = {
+        drain: false,
         flowJobName: mirrorId,
         requestedFlowState: FlowStatus.STATUS_RUNNING,
         flowConfigUpdate: {
@@ -214,7 +256,8 @@ export default function EditMirror({
             removedTables,
             updatedEnv: envResult.env,
             removedEnv,
-            destinationName,
+            // empty keeps the current destination
+            destinationName: destinationName ?? '',
           },
         },
         dropMirrorStats: false,
@@ -366,6 +409,52 @@ export default function EditMirror({
             }
           />
         </label>
+        {config.queryCdc &&
+          queryCdcFields.map(({ label, key, tips }) => (
+            <label key={`query-cdc-${key}`} style={settingLabel} title={tips}>
+              {label}
+              <TextField
+                variant='simple'
+                type={'number'}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                  setConfig({
+                    ...config,
+                    queryCdc: {
+                      ...config.queryCdc!,
+                      [key]: e.target.valueAsNumber,
+                    },
+                  })
+                }
+                value={
+                  Number.isNaN(config.queryCdc![key])
+                    ? ''
+                    : config.queryCdc![key]
+                }
+              />
+            </label>
+          ))}
+        {config.queryCdc && (
+          <label
+            style={settingLabel}
+            title='5-field cron expression, e.g. "0 * * * *", in UTC unless prefixed with CRON_TZ=<zone>. Overrides the sync interval when set; empty polls every sync interval.'
+          >
+            Sync Schedule (Cron)
+            <TextField
+              variant='simple'
+              placeholder='0 * * * *'
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                setConfig({
+                  ...config,
+                  queryCdc: {
+                    ...config.queryCdc!,
+                    syncCron: e.target.value.trim(),
+                  },
+                })
+              }
+              value={config.queryCdc.syncCron}
+            />
+          </label>
+        )}
         <label style={settingLabel}>
           Settings override
           <TextField
@@ -441,6 +530,13 @@ export default function EditMirror({
         sourcePeerName={mirrorState.cdcStatus?.config?.sourceName ?? ''}
         sourceType={mirrorState.cdcStatus?.sourceType}
         peerType={mirrorState.cdcStatus?.destinationType}
+        bigqueryReplicationMethod={
+          mirrorState.cdcStatus?.config?.bigqueryCdcConfig
+            ? bigQueryReplicationMethodFromJSON(
+                mirrorState.cdcStatus.config.bigqueryCdcConfig.replicationMethod
+              )
+            : undefined
+        }
         rows={rows}
         setRows={setRows}
         alreadySelectedTablesMapping={alreadySelectedTablesMapping}

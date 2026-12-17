@@ -34,6 +34,8 @@ import {
   handleCreateCDC,
   handleCreateQRep,
   handleValidateCDC,
+  IsBigQueryPeer,
+  IsClickHousePeer,
 } from './handlers';
 import { cdcSettings } from './helpers/cdc';
 import {
@@ -112,6 +114,12 @@ export default function CreateMirrors({ peersPromise }: CreateMirrorsProps) {
     destinationType.toString() === DBType[DBType.CLICKHOUSE] ||
     dBTypeToJSON(destinationType) === 'CLICKHOUSE';
 
+  // BigQuery CDC has no streaming pull, so only the ClickHouse query CDC sync path can consume it
+  const bigqueryCdcNeedsClickHouse =
+    mirrorType === MirrorType.CDC &&
+    IsBigQueryPeer(sourceType) &&
+    !cdcConfig.initialSnapshotOnly;
+
   const setSourcePeer = useCallback((peer: SingleValue<PeerListItem>) => {
     if (!peer) return;
     setQrepConfig((curr) => ({
@@ -124,13 +132,13 @@ export default function CreateMirrors({ peersPromise }: CreateMirrorsProps) {
     }));
     setSourceType(peer.type);
 
-    const typeDefaults = cdcSourceDefaults[peer.type];
-    if (typeDefaults) {
-      setCdcConfig((curr) => ({
-        ...curr,
-        ...typeDefaults,
-      }));
-    }
+    // bigqueryCdcConfig presence is what marks a mirror as BigQuery CDC, so drop it
+    // when moving to another source type
+    setCdcConfig((curr) => ({
+      ...curr,
+      bigqueryCdcConfig: undefined,
+      ...cdcSourceDefaults[peer.type],
+    }));
   }, []);
 
   const setDestinationPeer = useCallback((peer: SingleValue<PeerListItem>) => {
@@ -321,7 +329,13 @@ export default function CreateMirrors({ peersPromise }: CreateMirrorsProps) {
               placeholder={`Select the ${isSource ? 'source' : 'destination'} peer`}
               onChange={isSource ? setSourcePeer : setDestinationPeer}
               options={
-                (isSource ? peers.sourceItems : peers.destinationItems) ?? []
+                isSource
+                  ? (peers.sourceItems ?? [])
+                  : (peers.destinationItems ?? []).filter(
+                      (peer) =>
+                        !bigqueryCdcNeedsClickHouse ||
+                        IsClickHousePeer(peer.type)
+                    )
               }
               getOptionValue={getPeerValue}
               formatOptionLabel={getPeerLabel}

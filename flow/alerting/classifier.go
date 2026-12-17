@@ -3,6 +3,7 @@ package alerting
 import (
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -50,6 +51,9 @@ const (
 	MongoTLSInvalidServerCertSignature   = "tls: invalid signature by the server certificate"
 	MongoInvalidResumeToken              = "Invalid resume token"
 	MongoTooManyCursorsOpened            = "Cannot open a new cursor since too many cursors are already opened"
+	MongoSocketIOError                   = "Socket IO error"
+	MongoConnectionClosed                = "Connection closed"
+	MongoWaitingForSnapshot              = "Error waiting for snapshot not less than"
 
 	// mysqlGeometryLinearRingNotClosedError is the specific WKB parse failure raised by the
 	// go-geos library when a LinearRing's points do not close. Used to give a more specific code
@@ -64,6 +68,10 @@ const (
 	// unanswered: https://github.com/golang/net/blob/master/http2/transport.go
 	// The error is created with errors.New, so there is no sentinel or type to match on.
 	http2ClientConnectionLost = "http2: client connection lost"
+
+	// gcpUberMintError is a transient 400 invalid_grant from GCP STS during downscoped token exchange,
+	// raised after the source credentials were already accepted.
+	gcpUberMintError = "Error getting an UberMint"
 
 	bigQueryChangeHistoryBeforeTimeTravel = "change history start time is before allowed time travel interval"
 )
@@ -154,6 +162,10 @@ type ErrorInfo struct {
 	Code                 string
 }
 
+func unknownErrorInfo(source ErrorSource) ErrorInfo {
+	return ErrorInfo{Source: source, Code: "UNKNOWN"}
+}
+
 type ErrorClass struct {
 	Class  string
 	action ErrorAction
@@ -233,6 +245,9 @@ var (
 	}
 	ErrorNotifyInvalidSnapshotIdentifier = ErrorClass{
 		Class: "NOTIFY_INVALID_SNAPSHOT_IDENTIFIER", action: NotifyUser,
+	}
+	ErrorNotifySnapshotNoProgress = ErrorClass{
+		Class: "NOTIFY_SNAPSHOT_NO_PROGRESS", action: NotifyUser,
 	}
 	ErrorNotifyInvalidEnumValue = ErrorClass{
 		Class: "NOTIFY_INVALID_ENUM_VALUE", action: NotifyUser,
@@ -330,6 +345,9 @@ var (
 	ErrorNotifyPostgresLogicalMessageProcessing = ErrorClass{
 		Class: "NOTIFY_POSTGRES_LOGICAL_MESSAGE_PROCESSING_ERROR", action: NotifyUser,
 	}
+	ErrorNotifyDDLReplication = ErrorClass{
+		Class: "NOTIFY_DDL_REPLICATION", action: NotifyUser,
+	}
 	ErrorNotifyWalSegmentRemoved = ErrorClass{
 		Class: "NOTIFY_WAL_SEGMENT_REMOVED", action: NotifyUser,
 	}
@@ -399,10 +417,7 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 			if pgErr != nil {
 				return errorClass, pgErrorInfo
 			}
-			return errorClass, ErrorInfo{
-				Source: ErrorSourcePostgresCatalog,
-				Code:   "UNKNOWN",
-			}
+			return errorClass, unknownErrorInfo(ErrorSourcePostgresCatalog)
 		}
 
 		if _, ok := errors.AsType[*exceptions.DropFlowError](err); ok {
@@ -411,21 +426,7 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 				return errorClass, pgErrorInfo
 			}
 			// For now we are not making it as verbose, will take this up later
-			return errorClass, ErrorInfo{
-				Source: ErrorSourceOther,
-				Code:   "UNKNOWN",
-			}
-		}
-
-		if _, ok := errors.AsType[*exceptions.PostgresSetupError](err); ok {
-			errorClass := ErrorNotifyConnectivity
-			if pgErr != nil {
-				return errorClass, pgErrorInfo
-			}
-			return errorClass, ErrorInfo{
-				Source: pgErrSource,
-				Code:   "UNKNOWN",
-			}
+			return errorClass, unknownErrorInfo(ErrorSourceOther)
 		}
 	}
 
@@ -485,6 +486,16 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 			Source: pgErrSource,
 			Code:   "MISSING_PRIMARY_KEY",
 		}
+	}
+
+	// ahead of the SQLSTATE switch below, so a statement the destination rejected keeps its DDL
+	// code, and after the checks above, so a dropped connection under it is still retried
+	if ddlErr, ok := errors.AsType[*exceptions.DDLReplicationError](err); ok {
+		code := "DDL_REPLICATION_NOTICE"
+		if ddlErr.Blocking {
+			code = "DDL_REPLICATION_BLOCKED"
+		}
+		return ErrorNotifyDDLReplication, ErrorInfo{Source: ErrorSourcePostgres, Code: code}
 	}
 
 	if _, ok := errors.AsType[*exceptions.PostgresLogicalMessageProcessingError](err); ok {
@@ -588,10 +599,7 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 	}
 
 	if _, ok := errors.AsType[*exceptions.SSHTunnelSetupError](err); ok {
-		return ErrorNotifyConnectivity, ErrorInfo{
-			Source: ErrorSourceSSH,
-			Code:   "UNKNOWN",
-		}
+		return ErrorNotifyConnectivity, unknownErrorInfo(ErrorSourceSSH)
 	}
 
 	if _, ok := errors.AsType[*net.DNSError](err); ok {
@@ -605,6 +613,19 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 		return ErrorNotifyConnectivity, ErrorInfo{
 			Source: ErrorSourceNet,
 			Code:   "tls.CertificateVerificationError",
+		}
+	}
+
+	// Non-TLS bytes arrived on an established TLS connection; reconnecting recovers.
+	// https://github.com/golang/go/blob/go1.25.0/src/crypto/tls/conn.go#L658-L663
+	if tlsErr, ok := errors.AsType[tls.RecordHeaderError](err); ok &&
+		strings.HasPrefix(tlsErr.Msg, "received record with version") {
+		// Log the full header to see what arrived instead of TLS.
+		internal.LoggerFromCtx(ctx).Warn("TLS record header with unexpected version",
+			slog.String("recordHeader", hex.EncodeToString(tlsErr.RecordHeader[:])))
+		return ErrorRetryRecoverable, ErrorInfo{
+			Source: ErrorSourceNet,
+			Code:   "tls.RecordHeaderError",
 		}
 	}
 
@@ -630,6 +651,11 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 				Source: pgErrSource,
 				Code:   temporalErr.Type(),
 			}
+		case exceptions.ApplicationErrorTypeIrrecoverableSnapshotNoProgress:
+			return ErrorNotifySnapshotNoProgress, ErrorInfo{
+				Source: ErrorSourceOther,
+				Code:   temporalErr.Type(),
+			}
 		}
 		// Just in case we forget to classify some irrecoverable errors
 		if _, irrecoverable := exceptions.IrrecoverableApplicationErrorTypesMap[temporalErr.Type()]; irrecoverable {
@@ -645,10 +671,7 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 	}
 
 	if _, ok := errors.AsType[*pgconn.ConnectError](err); ok {
-		return ErrorNotifyConnectivity, ErrorInfo{
-			Source: pgErrSource,
-			Code:   "UNKNOWN",
-		}
+		return ErrorNotifyConnectivity, unknownErrorInfo(pgErrSource)
 	}
 
 	// Consolidated PostgreSQL error handling
@@ -869,7 +892,9 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 				return ErrorNotifyInvalidEnumValue, pgErrorInfo
 			}
 
-		case pgerrcode.CheckViolation, pgerrcode.UniqueViolation:
+		case pgerrcode.CheckViolation, pgerrcode.UniqueViolation, pgerrcode.NotNullViolation:
+			// Destination constraint that the source data does not satisfy,
+			// e.g. `null value in column "clientId" of relation "CarePlan" violates not-null constraint`
 			return ErrorNotifyConstraintViolation, pgErrorInfo
 
 		case pgerrcode.GeneratedAlways:
@@ -1047,10 +1072,27 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 			return ErrorNotifyConnectivity, mongoErrorInfo
 		case 18: // AuthenticationFailed
 			return ErrorNotifyConnectivity, mongoErrorInfo
+		case 29: // NonExistentPath
+			// observed with message "Socket IO error" on change streams, recovers on retry
+			if mongoCmdErr.HasErrorMessage(MongoSocketIOError) {
+				return ErrorRetryRecoverable, mongoErrorInfo
+			}
+			return ErrorOther, mongoErrorInfo
+		case 36: // RemoteChangeDetected
+			// Amazon DocumentDB reuses this code for "Connection closed" on change streams, recovers on retry
+			if mongoCmdErr.HasErrorMessage(MongoConnectionClosed) {
+				return ErrorRetryRecoverable, mongoErrorInfo
+			}
+			return ErrorOther, mongoErrorInfo
 		case 40: // ConflictingUpdateOperators
 			return ErrorRetryRecoverable, mongoErrorInfo
 		case 43: // CursorNotFound
 			return ErrorRetryRecoverable, mongoErrorInfo
+		case 50: // MaxTimeMSExpired
+			if mongoCmdErr.HasErrorMessage(MongoWaitingForSnapshot) {
+				return ErrorRetryRecoverable, mongoErrorInfo
+			}
+			return ErrorOther, mongoErrorInfo
 		case 91: // ShutdownInProgress
 			return ErrorIgnoreConnTemporary, mongoErrorInfo
 		case 202: // NetworkInterfaceExceededTimeLimit
@@ -1164,10 +1206,7 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 	}
 
 	if _, ok := errors.AsType[*exceptions.BigQueryError](err); ok {
-		bqErrorInfo := ErrorInfo{
-			Source: ErrorSourceBigQuery,
-			Code:   "UNKNOWN",
-		}
+		bqErrorInfo := unknownErrorInfo(ErrorSourceBigQuery)
 		if apiErr, ok := errors.AsType[*googleapi.Error](err); ok {
 			if apiErr.Code == 400 && strings.Contains(apiErr.Message, bigQueryChangeHistoryBeforeTimeTravel) {
 				bqErrorInfo.Code = "CHANGE_HISTORY_BEFORE_TIME_TRAVEL"
@@ -1208,10 +1247,7 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 	}
 
 	if _, ok := errors.AsType[*exceptions.GCSError](err); ok {
-		gcsErrorInfo := ErrorInfo{
-			Source: ErrorSourceGCS,
-			Code:   "UNKNOWN",
-		}
+		gcsErrorInfo := unknownErrorInfo(ErrorSourceGCS)
 		// https://docs.cloud.google.com/storage/docs/retry-strategy#retryable
 		gcsStatusErrorClass := func(statusCode int) ErrorClass {
 			if statusCode == 408 || statusCode == 429 || statusCode >= 500 {
@@ -1221,6 +1257,10 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 		}
 		if apiErr, ok := errors.AsType[*googleapi.Error](err); ok {
 			gcsErrorInfo.Code = strconv.Itoa(apiErr.Code)
+			if apiErr.Code == 400 && strings.Contains(apiErr.Body, `"invalid_grant"`) &&
+				strings.Contains(apiErr.Body, gcpUberMintError) {
+				return ErrorRetryRecoverable, gcsErrorInfo
+			}
 			return gcsStatusErrorClass(apiErr.Code), gcsErrorInfo
 		}
 		if authErr, ok := errors.AsType[*auth.Error](err); ok && authErr.Response != nil {
@@ -1240,10 +1280,7 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 
 	if s3Err, ok := errors.AsType[*exceptions.S3Error](err); ok {
 		s3ErrorClass := ErrorOther
-		s3ErrorInfo := ErrorInfo{
-			Source: ErrorSourceS3,
-			Code:   "UNKNOWN",
-		}
+		s3ErrorInfo := unknownErrorInfo(ErrorSourceS3)
 		if respErr, ok := errors.AsType[*awshttp.ResponseError](s3Err); ok {
 			if _, ok := retry.DefaultRetryableHTTPStatusCodes[respErr.HTTPStatusCode()]; ok {
 				s3ErrorClass = ErrorRetryRecoverable
@@ -1432,6 +1469,16 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 		return ErrorOther, chErrorInfo
 	}
 
+	if _, ok := errors.AsType[*peerdb_clickhouse.InvalidFragmentError](err); ok {
+		errInfo := unknownErrorInfo(ErrorSourceOther)
+		if tableCreationErr, ok := errors.AsType[*exceptions.ClickHouseNormalizedTableCreationError](err); ok {
+			errInfo.AdditionalAttributes = map[AdditionalErrorAttributeKey]string{
+				ErrorAttributeKeyTable: tableCreationErr.DestinationTable,
+			}
+		}
+		return ErrorNotifyInvalidDestinationTableDefinition, errInfo
+	}
+
 	if numericOutOfRangeError, ok := errors.AsType[*exceptions.NumericOutOfRangeError](err); ok {
 		return ErrorLossyConversion, ErrorInfo{
 			Source: "typeConversion",
@@ -1610,8 +1657,5 @@ func GetErrorClass(ctx context.Context, err error) (ErrorClass, ErrorInfo) {
 		}
 	}
 
-	return ErrorOther, ErrorInfo{
-		Source: ErrorSourceOther,
-		Code:   "UNKNOWN",
-	}
+	return ErrorOther, unknownErrorInfo(ErrorSourceOther)
 }

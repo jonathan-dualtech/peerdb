@@ -38,10 +38,11 @@ import (
 	"github.com/PeerDB-io/peerdb/flow/pkg/common"
 	"github.com/PeerDB-io/peerdb/flow/pua"
 	"github.com/PeerDB-io/peerdb/flow/shared"
-	"github.com/PeerDB-io/peerdb/flow/shared/concurrency"
 	"github.com/PeerDB-io/peerdb/flow/shared/exceptions"
 	"github.com/PeerDB-io/peerdb/flow/shared/telemetry"
 )
+
+const syncFlowHeartbeatInterval = 19 * time.Second
 
 type CheckMetadataTablesResult struct {
 	NeedsSetupMetadataTables bool
@@ -231,6 +232,7 @@ func (a *FlowableActivity) CreateRawTable(
 		}
 		defer dstClose(ctx)
 
+		config.ReplicateDdl = flowConfig.GetPostgresCdcConfig().GetReplicateDdl()
 		res, err := dstConn.CreateRawTable(ctx, config)
 		if err != nil {
 			return nil, a.Alerter.LogFlowError(ctx, config.FlowJobName, err)
@@ -335,6 +337,11 @@ func (a *FlowableActivity) CreateNormalizedTable(
 		return nil, err
 	}
 
+	sourceType, err := connectors.LoadFlowSourcePeerType(ctx, a.CatalogPool, config.FlowName)
+	if err != nil {
+		return nil, a.Alerter.LogFlowError(ctx, config.FlowName, fmt.Errorf("failed to load source peer type: %w", err))
+	}
+
 	numTablesToSetup.Store(int32(len(tableNameSchemaMapping)))
 	tableExistsMapping := make(map[string]bool, len(tableNameSchemaMapping))
 	for _, tableMapping := range config.TableMappings {
@@ -346,6 +353,7 @@ func (a *FlowableActivity) CreateNormalizedTable(
 			config,
 			tableIdentifier,
 			tableSchema,
+			sourceType,
 		)
 		if err != nil {
 			return nil, a.Alerter.LogFlowError(ctx, config.FlowName,
@@ -373,6 +381,61 @@ func (a *FlowableActivity) CreateNormalizedTable(
 	}, nil
 }
 
+// DrainActivity runs only after SyncFlow has stopped, so the committed batch boundary is stable.
+func (a *FlowableActivity) DrainActivity(
+	ctx context.Context,
+	config *protos.FlowConnectionConfigsCore,
+	options *protos.SyncFlowOptions,
+) error {
+	// Config keeps the table mappings the mirror started with, options also the tables added since.
+	// Normalize must see the column settings of added tables too (same as SyncFlow).
+	// Similar case as the one https://github.com/PeerDB-io/peerdb/pull/4998 fixed.
+	if options != nil {
+		config = proto.CloneOf(config)
+		config.TableMappings = options.TableMappings
+	}
+
+	ctx = context.WithValue(ctx, shared.FlowNameKey, config.FlowJobName)
+	ctx = internal.WithOperationContext(ctx, protos.FlowOperation_FLOW_OPERATION_NORMALIZE)
+	shutdown := common.HeartbeatRoutine(ctx, func() string { return "draining committed CDC batches" })
+	defer shutdown()
+
+	logger := internal.LoggerFromCtx(ctx)
+	destinationType, err := connectors.LoadPeerType(ctx, a.CatalogPool, config.DestinationName)
+	if err != nil {
+		return a.Alerter.LogFlowError(ctx, config.FlowJobName, err)
+	}
+	// Query-based CDC tracks batches per table and has its own normalize.
+	// (e.g: BigQuery source)
+	if isQueryCDCPath(config, destinationType) {
+		if err := a.drainQueryCDC(ctx, config); err != nil {
+			return a.Alerter.LogFlowError(ctx, config.FlowJobName, err)
+		}
+	} else { // Event subscription based CDC: Postgres, MySQL, MongoDB, ...
+		sourceType, err := connectors.LoadPeerType(ctx, a.CatalogPool, config.SourceName)
+		if err != nil {
+			return a.Alerter.LogFlowError(ctx, config.FlowJobName, err)
+		}
+		lastNormBatchID, err := getInitialNormalizeBatchID(
+			ctx, logger, a.CatalogPool, config.Env, config.DestinationName, destinationType, config.FlowJobName,
+		)
+		if err != nil {
+			return a.Alerter.LogFlowError(ctx, config.FlowJobName, err)
+		}
+		batchID, err := getLastSyncBatchID(
+			ctx, logger, a.CatalogPool, config.Env, config.DestinationName, destinationType, config.FlowJobName,
+		)
+		if err != nil {
+			return a.Alerter.LogFlowError(ctx, config.FlowJobName, err)
+		}
+		progress := newSyncNormalizeProgress(batchID, lastNormBatchID)
+		if err := a.startNormalize(ctx, config, sourceType, batchID, progress); err != nil {
+			return a.Alerter.LogFlowError(ctx, config.FlowJobName, err)
+		}
+	}
+	return nil
+}
+
 func (a *FlowableActivity) SyncFlow(
 	ctx context.Context,
 	config *protos.FlowConnectionConfigsCore,
@@ -381,7 +444,7 @@ func (a *FlowableActivity) SyncFlow(
 	activityCtx := ctx
 	// Heartbeats connector setup below, which must not exceed the activity's heartbeat
 	// timeout. Each sync path replaces it with its own heartbeat once it takes over.
-	stopSetupHeartbeat := sync.OnceFunc(common.HeartbeatRoutine(activityCtx, func() string { return "setup" }))
+	stopSetupHeartbeat := sync.OnceFunc(common.HeartbeatRoutineEvery(activityCtx, syncFlowHeartbeatInterval, func() string { return "setup" }))
 	defer stopSetupHeartbeat()
 
 	ctx, cancelCtx := context.WithCancel(ctx)
@@ -420,6 +483,10 @@ func (a *FlowableActivity) SyncFlow(
 	if err != nil {
 		return a.Alerter.LogFlowError(ctx, config.FlowJobName, fmt.Errorf("failed to load destination peer type: %w", err))
 	}
+	sourceType, err := connectors.LoadPeerType(ctx, a.CatalogPool, config.SourceName)
+	if err != nil {
+		return a.Alerter.LogFlowError(ctx, config.FlowJobName, fmt.Errorf("failed to load source peer type: %w", err))
+	}
 
 	srcConn, srcClose, err := connectors.GetByNameWithCDCDestinationTypeAs[connectors.CDCPullConnectorCore](
 		ctx, config.Env, a.CatalogPool, config.SourceName, destinationType,
@@ -432,7 +499,7 @@ func (a *FlowableActivity) SyncFlow(
 		// activity alive while closing the source, even after a worker shutdown has
 		// canceled the derived sync context.
 		stopSetupHeartbeat()
-		stopCloseHeartbeat := common.HeartbeatRoutine(activityCtx, func() string { return "closing source" })
+		stopCloseHeartbeat := common.HeartbeatRoutineEvery(activityCtx, syncFlowHeartbeatInterval, func() string { return "closing source" })
 		defer stopCloseHeartbeat()
 		srcClose(ctx)
 	}()
@@ -446,7 +513,7 @@ func (a *FlowableActivity) SyncFlow(
 		return a.syncFlowQueryCDC(ctx, config, options, srcConn.(connectors.QueryCDCPullConnector), &shutDown)
 	}
 
-	return a.syncFlowSharedStream(ctx, config, options, srcConn, destinationType, &shutDown)
+	return a.syncFlowSharedStream(ctx, config, options, srcConn, destinationType, sourceType, &shutDown)
 }
 
 // syncFlowSharedStream runs the classic shared-stream CDC path: a single pull+sync
@@ -458,6 +525,7 @@ func (a *FlowableActivity) syncFlowSharedStream(
 	options *protos.SyncFlowOptions,
 	srcConn connectors.CDCPullConnectorCore,
 	destinationType protos.DBType,
+	sourceType protos.DBType,
 	shutDown *atomic.Bool,
 ) error {
 	logger := internal.LoggerFromCtx(ctx)
@@ -469,7 +537,7 @@ func (a *FlowableActivity) syncFlowSharedStream(
 	var syncingBatchID atomic.Int64
 	var syncState atomic.Pointer[string]
 	syncState.Store(new("setup"))
-	shutdown := common.HeartbeatRoutine(ctx, func() string {
+	shutdown := common.HeartbeatRoutineEvery(ctx, syncFlowHeartbeatInterval, func() string {
 		// Must load Waiting after BatchID to avoid race saying we're waiting on currently processing batch
 		sBatchID := syncingBatchID.Load()
 		nBatchID := normalizingBatchID.Load()
@@ -491,8 +559,6 @@ func (a *FlowableActivity) syncFlowSharedStream(
 	}
 
 	normDone := make(chan struct{})
-	normRequests := concurrency.NewLastChan()
-	normResponses := concurrency.NewLastChan()
 
 	lastNormBatchID, err := getInitialNormalizeBatchID(
 		ctx, logger, a.CatalogPool, config.Env, config.DestinationName, destinationType, config.FlowJobName,
@@ -502,7 +568,6 @@ func (a *FlowableActivity) syncFlowSharedStream(
 	}
 	if lastNormBatchID > 0 {
 		normalizingBatchID.Store(lastNormBatchID)
-		normResponses.Update(lastNormBatchID)
 	}
 	lastSyncBatchID, err := getLastSyncBatchID(
 		ctx, logger, a.CatalogPool, config.Env, config.DestinationName, destinationType, config.FlowJobName,
@@ -511,12 +576,11 @@ func (a *FlowableActivity) syncFlowSharedStream(
 		return a.Alerter.LogFlowError(ctx, config.FlowJobName, err)
 	}
 	if lastSyncBatchID > lastNormBatchID {
-		// Batches synced before a restart would otherwise wait for the next sync to request normalize,
-		// which may never come if the source goes quiet
 		logger.Info("resuming normalize of batches synced before restart",
 			slog.Int64("lastSyncBatchID", lastSyncBatchID), slog.Int64("lastNormBatchID", lastNormBatchID))
-		normRequests.Update(lastSyncBatchID)
 	}
+	// Resume pending batches even if the source stays quiet after restart.
+	progress := newSyncNormalizeProgress(lastSyncBatchID, lastNormBatchID)
 	normBufferHours, err := internal.PeerDBNormalizeBufferHours(ctx, config.Env)
 	if err != nil {
 		return a.Alerter.LogFlowError(ctx, config.FlowJobName, err)
@@ -535,7 +599,7 @@ func (a *FlowableActivity) syncFlowSharedStream(
 	defer cancelNormCtx()
 	go func() {
 		defer close(normDone)
-		a.normalizeLoop(normCtx, logger, config, normRequests, normResponses, &normalizingBatchID, &normalizeWaiting)
+		a.normalizeLoop(normCtx, logger, config, sourceType, progress, &normalizingBatchID, &normalizeWaiting)
 	}()
 
 	var syncErr error
@@ -545,11 +609,11 @@ func (a *FlowableActivity) syncFlowSharedStream(
 
 		var syncResponse *model.SyncResponse
 		if config.System == protos.TypeSystem_Q {
-			syncResponse, syncErr = a.pullAndSync(ctx, config, options, srcConn.(connectors.CDCPullConnector),
-				normRequests, normResponses, normBufferSize, idleTimeout, &syncingBatchID, &syncState)
+			syncResponse, syncErr = a.pullAndSync(ctx, config, sourceType, options, srcConn.(connectors.CDCPullConnector),
+				progress, normBufferSize, idleTimeout, &syncingBatchID, &syncState)
 		} else {
-			syncResponse, syncErr = a.pullAndSyncPg(ctx, config, options, srcConn.(connectors.CDCPullPgConnector),
-				normRequests, normResponses, normBufferSize, idleTimeout, &syncingBatchID, &syncState)
+			syncResponse, syncErr = a.pullAndSyncPg(ctx, config, sourceType, options, srcConn.(connectors.CDCPullPgConnector),
+				progress, normBufferSize, idleTimeout, &syncingBatchID, &syncState)
 		}
 
 		if syncErr != nil && ctx.Err() == nil {
@@ -570,8 +634,6 @@ func (a *FlowableActivity) syncFlowSharedStream(
 
 	syncState.Store(new("cleanup"))
 	cancelNormCtx()
-	normRequests.Close()
-	normResponses.Close()
 	<-normDone
 
 	if shutDown.Load() {
@@ -593,10 +655,10 @@ func (a *FlowableActivity) syncFlowSharedStream(
 func (a *FlowableActivity) pullAndSync(
 	ctx context.Context,
 	config *protos.FlowConnectionConfigsCore,
+	sourceType protos.DBType,
 	options *protos.SyncFlowOptions,
 	srcConn connectors.CDCPullConnector,
-	normRequests *concurrency.LastChan,
-	normResponses *concurrency.LastChan,
+	progress *syncNormalizeProgress,
 	normBufferSize int64,
 	idleTimeout time.Duration,
 	syncingBatchID *atomic.Int64,
@@ -631,8 +693,8 @@ func (a *FlowableActivity) pullAndSync(
 			return stream, nil
 		}
 	}
-	return pullAndSyncCore(ctx, a, config, options, srcConn,
-		normRequests, normResponses, normBufferSize, idleTimeout,
+	return pullAndSyncCore(ctx, a, config, sourceType, options, srcConn,
+		progress, normBufferSize, idleTimeout,
 		syncingBatchID, syncWaiting, adaptStream,
 		connectors.CDCPullConnector.PullRecords,
 		connectors.CDCSyncConnector.SyncRecords)
@@ -641,17 +703,17 @@ func (a *FlowableActivity) pullAndSync(
 func (a *FlowableActivity) pullAndSyncPg(
 	ctx context.Context,
 	config *protos.FlowConnectionConfigsCore,
+	sourceType protos.DBType,
 	options *protos.SyncFlowOptions,
 	srcConn connectors.CDCPullPgConnector,
-	normRequests *concurrency.LastChan,
-	normResponses *concurrency.LastChan,
+	progress *syncNormalizeProgress,
 	normBufferSize int64,
 	idleTimeout time.Duration,
 	syncingBatchID *atomic.Int64,
 	syncWaiting *atomic.Pointer[string],
 ) (*model.SyncResponse, error) {
-	return pullAndSyncCore(ctx, a, config, options, srcConn,
-		normRequests, normResponses, normBufferSize, idleTimeout,
+	return pullAndSyncCore(ctx, a, config, sourceType, options, srcConn,
+		progress, normBufferSize, idleTimeout,
 		syncingBatchID, syncWaiting, nil,
 		connectors.CDCPullPgConnector.PullPg,
 		connectors.CDCSyncPgConnector.SyncPg)
@@ -771,6 +833,13 @@ func (a *FlowableActivity) ReplicateQRepPartitions(ctx context.Context,
 		slog.String("table", config.WatermarkTable),
 		slog.Int64("batchID", int64(partitions.BatchId)),
 		slog.Int("totalPartitions", numPartitions))
+
+	// only snapshots set it, standalone QRep mirrors don't
+	sourceType, err := connectors.LoadPeerType(ctx, a.CatalogPool, config.SourceName)
+	if err != nil {
+		return a.Alerter.LogFlowError(ctx, config.FlowJobName, fmt.Errorf("failed to load source peer type: %w", err))
+	}
+	config.SourceType = sourceType
 
 	qRepPullCoreConn, qRepPullCoreClose, err := connectors.GetByNameAs[connectors.QRepPullConnectorCore](
 		ctx, config.Env, a.CatalogPool, config.SourceName)
@@ -1683,10 +1752,7 @@ func (a *FlowableActivity) recordSlotInformation(
 	}
 	defer srcClose(ctx)
 
-	slotName := connpostgres.GetDefaultSlotName(info.config.FlowJobName)
-	if info.config.ReplicationSlotName != "" {
-		slotName = info.config.ReplicationSlotName
-	}
+	slotName := connpostgres.GetSlotName(info.config.FlowJobName, info.config.ReplicationSlotName)
 	peerName := info.config.SourceName
 
 	if err := srcConn.HandleSlotInfo(ctx, a.Alerter, a.CatalogPool, &alerting.AlertKeys{
@@ -1774,6 +1840,7 @@ var activeFlowStatuses = map[protos.FlowStatus]struct{}{
 	protos.FlowStatus_STATUS_RUNNING:   {},
 	protos.FlowStatus_STATUS_PAUSED:    {},
 	protos.FlowStatus_STATUS_PAUSING:   {},
+	protos.FlowStatus_STATUS_DRAINING:  {},
 	protos.FlowStatus_STATUS_SETUP:     {},
 	protos.FlowStatus_STATUS_SNAPSHOT:  {},
 	protos.FlowStatus_STATUS_RESYNC:    {},
@@ -1985,6 +2052,9 @@ func (a *FlowableActivity) ReplicateXminPartition(ctx context.Context,
 	})
 	defer shutdown()
 
+	// xmin mirrors are standalone QRep mirrors, which don't set it
+	config.SourceType = protos.DBType_POSTGRES
+
 	switch config.System {
 	case protos.TypeSystem_Q:
 		stream := model.NewQRecordStream(shared.QRepChannelSize)
@@ -2029,6 +2099,7 @@ func (a *FlowableActivity) AddTablesToPublication(ctx context.Context, cfg *prot
 		FlowJobName:      cfg.FlowJobName,
 		PublicationName:  cfg.PublicationName,
 		AdditionalTables: additionalTableMappings,
+		ReplicateDdl:     cfg.GetPostgresCdcConfig().GetReplicateDdl(),
 	}); err != nil {
 		return a.Alerter.LogFlowError(ctx, cfg.FlowJobName, err)
 	}
@@ -2150,6 +2221,23 @@ func (a *FlowableActivity) SkipPendingNormalizeForTables(
 	ctx = context.WithValue(ctx, shared.FlowNameKey, cfg.FlowJobName)
 	logger := log.With(internal.LoggerFromCtx(ctx), slog.String(string(shared.FlowNameKey), cfg.FlowJobName))
 	pgMetadata := connmetadata.NewPostgresMetadataFromCatalog(logger, a.CatalogPool)
+
+	destinationType, err := connectors.LoadPeerType(ctx, a.CatalogPool, cfg.DestinationName)
+	if err != nil {
+		return a.Alerter.LogFlowError(ctx, cfg.FlowJobName, fmt.Errorf("failed to load destination peer type: %w", err))
+	}
+	if isQueryCDCPath(cfg, destinationType) {
+		// query-based CDC tracks normalize progress per source table and stages its own batches
+		sourceTables := make([]string, 0, len(tableMappings))
+		for _, tm := range tableMappings {
+			sourceTables = append(sourceTables, tm.SourceTableIdentifier)
+		}
+		if err := pgMetadata.SkipQueryCDCPendingBatches(ctx, cfg.FlowJobName, sourceTables); err != nil {
+			return a.Alerter.LogFlowError(ctx, cfg.FlowJobName, err)
+		}
+		return nil
+	}
+
 	syncBatchID, err := pgMetadata.GetLastSyncBatchID(ctx, cfg.FlowJobName)
 	if err != nil {
 		return a.Alerter.LogFlowError(ctx, cfg.FlowJobName, fmt.Errorf("failed to get last sync batch id: %w", err))
@@ -2485,11 +2573,20 @@ func (a *FlowableActivity) RunPgDumpSchema(
 		fmt.Sprintf("starting pg_dump schema migration from %s to %s", input.SourceName, input.DestinationName))
 
 	start := time.Now()
-	if err := connpostgres.RunPgDumpSchema(ctx, srcPgConfig.PostgresConfig, dstPgConfig.PostgresConfig); err != nil {
+	ignoredErrors, err := connpostgres.RunPgDumpSchema(ctx, srcPgConfig.PostgresConfig, dstPgConfig.PostgresConfig)
+	if err != nil {
 		return false, a.Alerter.LogFlowError(ctx, input.FlowName, fmt.Errorf("pg_dump schema migration failed: %w", err))
 	}
 
 	elapsed := time.Since(start).Round(time.Millisecond)
+	if ignoredErrors != "" {
+		logger.Warn("pg_dump schema migration completed with skipped statements",
+			slog.Duration("elapsed", elapsed), slog.String("errors", ignoredErrors))
+		a.Alerter.LogFlowWarning(ctx, input.FlowName,
+			fmt.Errorf("pg_dump schema migration completed in %s, but some statements were skipped:\n%s", elapsed, ignoredErrors))
+		return true, nil
+	}
+
 	logger.Info("pg_dump schema migration completed successfully", slog.Duration("elapsed", elapsed))
 	a.Alerter.LogFlowInfo(ctx, input.FlowName,
 		fmt.Sprintf("pg_dump schema migration completed successfully in %s", elapsed))
