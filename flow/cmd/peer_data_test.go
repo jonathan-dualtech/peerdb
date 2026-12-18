@@ -177,16 +177,22 @@ func TestRestoreRedactedSecrets(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			newCfg := func() *protos.PostgresConfig {
-				return &protos.PostgresConfig{Host: "db", Port: 5432, Password: "stored-pw", RootCa: proto.String("ca"),
-					SshConfig: &protos.SSHConfig{Host: "bastion", Port: 22, HostKey: "hk"}}
+				return &protos.PostgresConfig{
+					Host: "db", Port: 5432, Password: "stored-pw", RootCa: proto.String("ca"),
+					SshConfig: &protos.SSHConfig{Host: "bastion", Port: 22, HostKey: "hk"},
+				}
 			}
-			stored := &protos.Peer{Name: "pg", Type: protos.DBType_POSTGRES,
-				Config: &protos.Peer_PostgresConfig{PostgresConfig: newCfg()}}
+			stored := &protos.Peer{
+				Name: "pg", Type: protos.DBType_POSTGRES,
+				Config: &protos.Peer_PostgresConfig{PostgresConfig: newCfg()},
+			}
 			cfg := newCfg()
 			cfg.Password = "********"
 			mutate(cfg)
-			peer := &protos.Peer{Name: "pg", Type: protos.DBType_POSTGRES,
-				Config: &protos.Peer_PostgresConfig{PostgresConfig: cfg}}
+			peer := &protos.Peer{
+				Name: "pg", Type: protos.DBType_POSTGRES,
+				Config: &protos.Peer_PostgresConfig{PostgresConfig: cfg},
+			}
 			require.ErrorContains(t, restoreRedactedSecrets(peer, stored), "secrets must be entered again")
 			require.Equal(t, "********", peer.GetPostgresConfig().Password)
 		})
@@ -195,12 +201,16 @@ func TestRestoreRedactedSecrets(t *testing.T) {
 	t.Run("clickhouse s3 endpoint changed", func(t *testing.T) {
 		t.Parallel()
 		stored := &protos.Peer{Name: "ch", Type: protos.DBType_CLICKHOUSE, Config: &protos.Peer_ClickhouseConfig{
-			ClickhouseConfig: &protos.ClickhouseConfig{Host: "ch", Port: 9000,
-				S3: &protos.S3Config{Url: "s3://b", Endpoint: proto.String("https://minio"), SecretAccessKey: proto.String("s")}},
+			ClickhouseConfig: &protos.ClickhouseConfig{
+				Host: "ch", Port: 9000,
+				S3: &protos.S3Config{Url: "s3://b", Endpoint: proto.String("https://minio"), SecretAccessKey: proto.String("s")},
+			},
 		}}
 		peer := &protos.Peer{Name: "ch", Type: protos.DBType_CLICKHOUSE, Config: &protos.Peer_ClickhouseConfig{
-			ClickhouseConfig: &protos.ClickhouseConfig{Host: "ch", Port: 9000,
-				S3: &protos.S3Config{Url: "s3://b", Endpoint: proto.String("https://attacker"), SecretAccessKey: proto.String("********")}},
+			ClickhouseConfig: &protos.ClickhouseConfig{
+				Host: "ch", Port: 9000,
+				S3: &protos.S3Config{Url: "s3://b", Endpoint: proto.String("https://attacker"), SecretAccessKey: proto.String("********")},
+			},
 		}}
 		require.ErrorContains(t, restoreRedactedSecrets(peer, stored), "secrets must be entered again")
 		require.Equal(t, "********", peer.GetClickhouseConfig().S3.GetSecretAccessKey())
