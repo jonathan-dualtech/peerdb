@@ -28,6 +28,13 @@ func (h *FlowRequestHandler) ValidatePeer(
 		}, NewInvalidArgumentApiError(fmt.Errorf("no peer name provided"))
 	}
 
+	if apiErr := h.resolveRedactedSecrets(ctx, req.Peer); apiErr != nil {
+		return &protos.ValidatePeerResponse{
+			Status:  protos.ValidatePeerStatus_INVALID,
+			Message: apiErr.Error(),
+		}, apiErr
+	}
+
 	validatePeerDeadline := 15 * time.Second
 	if req.Peer.Type == protos.DBType_CLICKHOUSE {
 		// if instance is overloaded, DDL can take longer than 15s to execute

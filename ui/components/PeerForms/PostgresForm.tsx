@@ -9,7 +9,9 @@ import { useSelectTheme } from '@/app/styles/select';
 import InfoPopover from '@/components/InfoPopover';
 import {
   AwsIAMAuthConfigType,
+  awsIAMAuthConfigTypeToJSON,
   PostgresAuthType,
+  postgresAuthTypeToJSON,
   PostgresConfig,
   SSHConfig,
 } from '@/grpc_generated/peers';
@@ -21,7 +23,8 @@ import { Tooltip } from '@/lib/Tooltip';
 import { useSearchParams } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import ReactSelect from 'react-select';
-import { handleFieldChange, handleSSHParam } from './common';
+import { getConfigField, handleFieldChange, handleSSHParam } from './common';
+import { REDACTED, SavedSecret } from './SavedSecret';
 
 interface PostgresProps {
   settings: PeerSetting[];
@@ -36,8 +39,14 @@ export default function PostgresForm({
 }: PostgresProps) {
   const selectTheme = useSelectTheme();
   const searchParams = useSearchParams();
-  const [showSSH, setShowSSH] = useState(false);
-  const [sshConfig, setSSHConfig] = useState(blankSSHConfig);
+  const [showSSH, setShowSSH] = useState(!!config.sshConfig);
+  const [sshConfig, setSSHConfig] = useState(
+    config.sshConfig ?? blankSSHConfig
+  );
+  const selectValue = (field?: string) =>
+    field === 'authType'
+      ? postgresAuthTypeToJSON(config.authType)
+      : config.awsAuth && awsIAMAuthConfigTypeToJSON(config.awsAuth.authType);
 
   useEffect(() => {
     const host = searchParams?.get('host');
@@ -77,6 +86,7 @@ export default function PostgresForm({
             action={
               <div>
                 <Switch
+                  defaultChecked={!!getConfigField(config, setting.field)}
                   onCheckedChange={(val: boolean) =>
                     setting.stateHandler(val, setter)
                   }
@@ -98,7 +108,8 @@ export default function PostgresForm({
               <div>
                 <ReactSelect
                   defaultValue={setting.options?.find(
-                    ({ value }) => value === setting.default
+                    ({ value }) =>
+                      value === (selectValue(setting.field) ?? setting.default)
                   )}
                   placeholder={setting.placeholder}
                   onChange={(val) =>
@@ -151,24 +162,36 @@ export default function PostgresForm({
                       alignItems: 'center',
                     }}
                   >
-                    <TextField
-                      variant='simple'
-                      style={
-                        setting.type === 'file'
-                          ? { border: 'none', height: 'auto' }
-                          : { border: 'auto' }
-                      }
-                      type={setting.type}
-                      defaultValue={setting.default}
-                      disabled={
-                        setting.field?.startsWith('clientTls.')
-                          ? !config.requireTls
-                          : undefined
-                      }
-                      onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                        handleFieldChange(e, setting, setter)
-                      }
-                    />
+                    {getConfigField(config, setting.field) === REDACTED ? (
+                      <SavedSecret
+                        isFile={setting.type === 'file'}
+                        onChange={() => setting.stateHandler('', setter)}
+                      />
+                    ) : (
+                      <TextField
+                        variant='simple'
+                        style={
+                          setting.type === 'file'
+                            ? { border: 'none', height: 'auto' }
+                            : { border: 'auto' }
+                        }
+                        type={setting.type}
+                        defaultValue={
+                          setting.type === 'file'
+                            ? undefined
+                            : ((getConfigField(config, setting.field) as
+                                string | number | undefined) ?? setting.default)
+                        }
+                        disabled={
+                          setting.field?.startsWith('clientTls.')
+                            ? !config.requireTls
+                            : undefined
+                        }
+                        onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                          handleFieldChange(e, setting, setter)
+                        }
+                      />
+                    )}
                     {setting.tips && (
                       <InfoPopover
                         tips={setting.tips}
@@ -196,68 +219,78 @@ export default function PostgresForm({
       </Label>
       <div style={{ width: '50%', display: 'flex', alignItems: 'center' }}>
         <Label variant='subheadline'>Configure SSH Tunnel</Label>
-        <Switch onCheckedChange={(state) => setShowSSH(state)} />
+        <Switch
+          defaultChecked={showSSH}
+          onCheckedChange={(state) => setShowSSH(state)}
+        />
       </div>
       {showSSH &&
-        sshSetting.map((sshParam, index) => (
-          <RowWithTextField
-            key={index}
-            label={
-              <Label>
-                {sshParam.label}{' '}
-                {!sshParam.optional && (
-                  <Tooltip
-                    style={{ width: '100%' }}
-                    content='This is a required field.'
-                  >
-                    <Label colorName='lowContrast' colorSet='destructive'>
-                      *
-                    </Label>
-                  </Tooltip>
-                )}
-              </Label>
-            }
-            action={
-              <div
-                style={{
-                  display: 'flex',
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                }}
-              >
-                {sshParam.label === 'SSH Private Key' ? (
-                  <TextField
-                    variant='simple'
-                    onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                      handleSSHParam(e, sshParam, setSSHConfig)
-                    }
-                    style={{ border: 'none' }}
-                    type={sshParam.type}
-                  />
-                ) : (
-                  <TextField
-                    variant='simple'
-                    onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                      handleSSHParam(e, sshParam, setSSHConfig)
-                    }
-                    style={{
-                      height: sshParam.type === 'textarea' ? '15rem' : 'auto',
-                    }}
-                    type={sshParam.type}
-                    value={
-                      (sshConfig as SSHConfig)[
-                        sshParam.label === "Host's Public Key"
-                          ? 'hostKey'
-                          : (sshParam.label.toLowerCase() as keyof SSHConfig)
-                      ] ?? ''
-                    }
-                  />
-                )}
-                {sshParam.tips && <InfoPopover tips={sshParam.tips} />}
-              </div>
-            }
-          />
-        ))}
+        sshSetting.map((sshParam, index) => {
+          const sshKey: keyof SSHConfig =
+            sshParam.label === "Host's Public Key"
+              ? 'hostKey'
+              : sshParam.label === 'SSH Private Key'
+                ? 'privateKey'
+                : (sshParam.label.toLowerCase() as keyof SSHConfig);
+          return (
+            <RowWithTextField
+              key={index}
+              label={
+                <Label>
+                  {sshParam.label}{' '}
+                  {!sshParam.optional && (
+                    <Tooltip
+                      style={{ width: '100%' }}
+                      content='This is a required field.'
+                    >
+                      <Label colorName='lowContrast' colorSet='destructive'>
+                        *
+                      </Label>
+                    </Tooltip>
+                  )}
+                </Label>
+              }
+              action={
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                  }}
+                >
+                  {sshConfig[sshKey] === REDACTED ? (
+                    <SavedSecret
+                      isFile={sshParam.type === 'file'}
+                      onChange={() => sshParam.stateHandler('', setSSHConfig)}
+                    />
+                  ) : sshParam.label === 'SSH Private Key' ? (
+                    <TextField
+                      variant='simple'
+                      onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                        handleSSHParam(e, sshParam, setSSHConfig)
+                      }
+                      style={{ border: 'none' }}
+                      type={sshParam.type}
+                    />
+                  ) : (
+                    <TextField
+                      variant='simple'
+                      onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                        handleSSHParam(e, sshParam, setSSHConfig)
+                      }
+                      style={{
+                        height: sshParam.type === 'textarea' ? '15rem' : 'auto',
+                      }}
+                      type={sshParam.type}
+                      value={sshConfig[sshKey] ?? ''}
+                    />
+                  )}
+                  {sshParam.tips && <InfoPopover tips={sshParam.tips} />}
+                </div>
+              }
+            />
+          );
+        })}
     </>
   );
 }

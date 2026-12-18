@@ -18,6 +18,7 @@ import ElasticsearchConfigForm from '@/components/PeerForms/ElasticsearchConfigF
 import EventhubsForm from '@/components/PeerForms/Eventhubs/EventhubGroupConfig';
 import ThemedToastContainer from '@/components/ThemedToastContainer';
 import {
+  ClickhouseConfig,
   CockroachDBConfig,
   ElasticsearchConfig,
   EventHubGroupConfig,
@@ -25,6 +26,7 @@ import {
   MySqlConfig,
   PostgresConfig,
 } from '@/grpc_generated/peers';
+import { PeerInfoResponse } from '@/grpc_generated/route';
 import { Button } from '@/lib/Button';
 import { ButtonGroup } from '@/lib/ButtonGroup';
 import { Label } from '@/lib/Label';
@@ -34,7 +36,7 @@ import { TextField } from '@/lib/TextField';
 import { Tooltip } from '@/lib/Tooltip';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import React, { useState, useTransition } from 'react';
+import React, { useEffect, useState, useTransition } from 'react';
 import { handleCreate, handleValidate } from './handlers';
 import { clickhouseSetting } from './helpers/ch';
 import { getBlankSetting } from './helpers/common';
@@ -63,6 +65,7 @@ export default function CreateConfig({ params }: CreateConfigProps) {
   const [loading, startTransition] = useTransition();
   const peerLabel = peerType.toUpperCase().replaceAll('%20', ' ');
   const [nameValidityMessage, setNameValidityMessage] = useState<string>('');
+  const [storedConfigLoaded, setStoredConfigLoaded] = useState(false);
 
   const getDBType = () => {
     if (
@@ -77,6 +80,26 @@ export default function CreateConfig({ params }: CreateConfigProps) {
     }
     return peerType;
   };
+  const dbType = getDBType();
+  const editsStoredConfig =
+    !!peerName && (dbType === 'POSTGRES' || dbType === 'CLICKHOUSE');
+
+  useEffect(() => {
+    if (!editsStoredConfig || !peerName) return;
+    fetch(`/api/v1/peers/info/${encodeURIComponent(peerName)}`, {
+      cache: 'no-store',
+    })
+      .then((res) => res.json())
+      .then((json) => {
+        const { peer } = PeerInfoResponse.fromJSON(json);
+        const stored =
+          dbType === 'POSTGRES' ? peer?.postgresConfig : peer?.clickhouseConfig;
+        if (!stored) throw new Error(json.message ?? 'peer not found');
+        setConfig(stored);
+        setStoredConfigLoaded(true);
+      })
+      .catch((err) => notifyErr(`Failed to load peer ${peerName}: ${err}`));
+  }, [editsStoredConfig, peerName, dbType]);
 
   const configComponentMap = () => {
     switch (getDBType()) {
@@ -102,7 +125,11 @@ export default function CreateConfig({ params }: CreateConfigProps) {
         return <BigqueryForm setter={setConfig} />;
       case 'CLICKHOUSE':
         return (
-          <ClickHouseForm settings={clickhouseSetting} setter={setConfig} />
+          <ClickHouseForm
+            settings={clickhouseSetting}
+            setter={setConfig}
+            config={config as ClickhouseConfig}
+          />
         );
       case 'COCKROACHDB':
         return (
@@ -225,7 +252,9 @@ export default function CreateConfig({ params }: CreateConfigProps) {
           Configuration
         </Label>
 
-        <div style={{ minWidth: '40vw' }}>{configComponentMap()}</div>
+        <div style={{ minWidth: '40vw' }}>
+          {(!editsStoredConfig || storedConfigLoaded) && configComponentMap()}
+        </div>
 
         <ButtonGroup>
           <Button as={Link} href='/peers/create'>

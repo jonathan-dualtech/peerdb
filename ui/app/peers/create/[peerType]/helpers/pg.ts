@@ -54,6 +54,7 @@ export const postgresSetting: PeerSetting[] = [
   },
   {
     label: 'Require TLS?',
+    field: 'requireTls',
     stateHandler: (value, setter) =>
       setter((curr) => ({ ...curr, requireTls: value as boolean })),
     type: 'switch',
@@ -62,6 +63,7 @@ export const postgresSetting: PeerSetting[] = [
   },
   {
     label: 'Skip Certificate Verification?',
+    field: 'skipCertVerification',
     stateHandler: (value, setter) =>
       setter((curr) => ({ ...curr, skipCertVerification: value as boolean })),
     type: 'switch',
@@ -70,6 +72,7 @@ export const postgresSetting: PeerSetting[] = [
   },
   {
     label: 'Root Certificate',
+    field: 'rootCa',
     stateHandler: (value, setter) => {
       if (!value) {
         // remove key from state if empty
@@ -204,7 +207,7 @@ export const postgresSetting: PeerSetting[] = [
   },
   {
     label: 'IAM Role to Assume',
-    field: 'awsAuth.role.assumeIamRole',
+    field: 'awsAuth.role.assumeRoleArn',
     stateHandler: (value, setter) =>
       setter((curr) => {
         let pgConfig = curr as PostgresConfig;
@@ -215,7 +218,7 @@ export const postgresSetting: PeerSetting[] = [
   },
   {
     label: 'Chained IAM Role to Assume',
-    field: 'awsAuth.role.chainedIamRole',
+    field: 'awsAuth.role.chainedRoleArn',
     stateHandler: (value, setter) =>
       setter((curr) => {
         let pgConfig = curr as PostgresConfig;

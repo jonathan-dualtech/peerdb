@@ -27,14 +27,111 @@ func redactProto(message proto.Message) {
 	message.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
 		if fd.Kind() == protoreflect.MessageKind {
 			redactProto(v.Message().Interface())
-		} else if fd.Kind() == protoreflect.StringKind {
-			redacted := proto.GetExtension(fd.Options().(*descriptorpb.FieldOptions), protos.E_PeerdbRedacted).(bool)
-			if redacted {
-				message.ProtoReflect().Set(fd, protoreflect.ValueOfString("********"))
+		} else if isRedactedField(fd) {
+			message.ProtoReflect().Set(fd, protoreflect.ValueOfString(redactedValue))
+		}
+		return true
+	})
+}
+
+const redactedValue = "********"
+
+func isRedactedField(fd protoreflect.FieldDescriptor) bool {
+	return fd.Kind() == protoreflect.StringKind &&
+		proto.GetExtension(fd.Options().(*descriptorpb.FieldOptions), protos.E_PeerdbRedacted).(bool)
+}
+
+func hasRedactedValue(message protoreflect.Message) bool {
+	found := false
+	message.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Kind() == protoreflect.MessageKind && fd.Cardinality() != protoreflect.Repeated {
+			found = hasRedactedValue(v.Message())
+		} else {
+			found = isRedactedField(fd) && v.String() == redactedValue
+		}
+		return !found
+	})
+	return found
+}
+
+// restoreRedactedSecrets lets an edit send back the masked secrets GetPeerInfo returned
+// and keep the stored values, without the UI ever seeing them.
+func restoreRedactedSecrets(peer *protos.Peer, stored *protos.Peer) error {
+	if peer.Type != protos.DBType_POSTGRES && peer.Type != protos.DBType_CLICKHOUSE {
+		return fmt.Errorf("peer %s: masked secrets can only be kept for postgres and clickhouse peers", peer.Name)
+	}
+	if peer.Type != stored.Type {
+		return fmt.Errorf("peer %s is %s, not %s: masked secrets can only be kept for the same peer type",
+			peer.Name, stored.Type, peer.Type)
+	}
+	if secretTargetsChanged(peer.ProtoReflect(), stored.ProtoReflect()) {
+		return fmt.Errorf("peer %s: connection target or TLS settings changed, so its secrets must be entered again", peer.Name)
+	}
+	restoreRedactedFields(peer.ProtoReflect(), stored.ProtoReflect())
+	return nil
+}
+
+// Stored secrets are only reused against the same destination and trust setup, otherwise an edit could send them
+// to another server. The list covers the postgres and clickhouse configs, the only types restoreRedactedSecrets accepts.
+var secretTargetFields = map[protoreflect.Name]bool{
+	"host": true, "port": true, "url": true, "endpoint": true, "s3_path": true, "region": true,
+	"tls_host": true, "require_tls": true, "disable_tls": true, "skip_cert_verification": true,
+	"root_ca": true, "host_key": true, "tls_certificate_directory": true,
+}
+
+func secretTargetsChanged(message protoreflect.Message, stored protoreflect.Message) bool {
+	changed := false
+	compare := func(a protoreflect.Message, b protoreflect.Message) {
+		a.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+			if fd.Kind() == protoreflect.MessageKind && fd.Cardinality() != protoreflect.Repeated {
+				changed = secretTargetsChanged(v.Message(), b.Get(fd).Message())
+			} else {
+				other := b.Get(fd)
+				changed = secretTargetFields[fd.Name()] && !v.Equal(other) &&
+					!(isRedactedField(fd) && (v.String() == redactedValue || other.String() == redactedValue))
+			}
+			return !changed
+		})
+	}
+	compare(message, stored)
+	if !changed {
+		compare(stored, message)
+	}
+	return changed
+}
+
+func restoreRedactedFields(message protoreflect.Message, stored protoreflect.Message) {
+	message.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Kind() == protoreflect.MessageKind && fd.Cardinality() != protoreflect.Repeated {
+			restoreRedactedFields(v.Message(), stored.Get(fd).Message())
+		} else if isRedactedField(fd) && v.String() == redactedValue {
+			if stored.Has(fd) {
+				message.Set(fd, stored.Get(fd))
+			} else {
+				message.Clear(fd)
 			}
 		}
 		return true
 	})
+}
+
+// resolveRedactedSecrets fills masked secrets from the catalog copy of the peer, if any were sent.
+func (h *FlowRequestHandler) resolveRedactedSecrets(ctx context.Context, peer *protos.Peer) APIError {
+	if !hasRedactedValue(peer.ProtoReflect()) {
+		return nil
+	}
+	stored, err := connectors.LoadPeer(ctx, h.pool, peer.Name)
+	if err != nil {
+		if _, ok := errors.AsType[*exceptions.NotFoundError](err); ok {
+			return NewFailedPreconditionApiError(
+				fmt.Errorf("peer %s has masked secrets but does not exist yet: %w", peer.Name, err))
+		}
+		return NewInternalApiError(fmt.Errorf("failed to load peer: %w", err))
+	}
+	if err := restoreRedactedSecrets(peer, stored); err != nil {
+		return NewFailedPreconditionApiError(err)
+	}
+	return nil
 }
 
 // newPeerConnectorApiError tags connector creation failures caused by an unreachable source,

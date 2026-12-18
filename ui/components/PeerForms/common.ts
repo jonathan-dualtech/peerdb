@@ -63,3 +63,12 @@ export function handleSSHParam(
     setting.stateHandler(e.target.value, setter);
   }
 }
+
+export function getConfigField(config: object, field?: string) {
+  return field
+    ?.split('.')
+    .reduce<unknown>(
+      (curr, key) => (curr as Record<string, unknown> | undefined)?.[key],
+      config
+    );
+}
