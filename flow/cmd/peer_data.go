@@ -57,19 +57,26 @@ func hasRedactedValue(message protoreflect.Message) bool {
 // restoreRedactedSecrets lets an edit send back the masked secrets GetPeerInfo returned
 // and keep the stored values, without the UI ever seeing them.
 func restoreRedactedSecrets(peer *protos.Peer, stored *protos.Peer) error {
+	if peer.Type != protos.DBType_POSTGRES && peer.Type != protos.DBType_CLICKHOUSE {
+		return fmt.Errorf("peer %s: masked secrets can only be kept for postgres and clickhouse peers", peer.Name)
+	}
 	if peer.Type != stored.Type {
 		return fmt.Errorf("peer %s is %s, not %s: masked secrets can only be kept for the same peer type",
 			peer.Name, stored.Type, peer.Type)
 	}
 	if secretTargetsChanged(peer.ProtoReflect(), stored.ProtoReflect()) {
-		return fmt.Errorf("peer %s: host, port, url or endpoint changed, so its secrets must be entered again", peer.Name)
+		return fmt.Errorf("peer %s: connection target or TLS settings changed, so its secrets must be entered again", peer.Name)
 	}
 	restoreRedactedFields(peer.ProtoReflect(), stored.ProtoReflect())
 	return nil
 }
 
-// stored secrets are only reused against the same destination, otherwise an edit could send them to another server
-var secretTargetFields = map[protoreflect.Name]bool{"host": true, "port": true, "url": true, "endpoint": true, "s3_path": true}
+// Stored secrets are only reused against the same destination and TLS setup, otherwise an edit could send them
+// to another server. The list covers the postgres and clickhouse configs, the only types restoreRedactedSecrets accepts.
+var secretTargetFields = map[protoreflect.Name]bool{
+	"host": true, "port": true, "url": true, "endpoint": true, "s3_path": true, "region": true,
+	"tls_host": true, "require_tls": true, "disable_tls": true, "skip_cert_verification": true,
+}
 
 func secretTargetsChanged(message protoreflect.Message, stored protoreflect.Message) bool {
 	changed := false

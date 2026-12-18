@@ -168,6 +168,7 @@ func TestRestoreRedactedSecrets(t *testing.T) {
 		"port changed":     func(c *protos.PostgresConfig) { c.Port = 6543 },
 		"ssh host changed": func(c *protos.PostgresConfig) { c.SshConfig.Host = "attacker" },
 		"ssh removed":      func(c *protos.PostgresConfig) { c.SshConfig = nil },
+		"tls skipped":      func(c *protos.PostgresConfig) { c.SkipCertVerification = true },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -199,6 +200,17 @@ func TestRestoreRedactedSecrets(t *testing.T) {
 		}}
 		require.ErrorContains(t, restoreRedactedSecrets(peer, stored), "secrets must be entered again")
 		require.Equal(t, "********", peer.GetClickhouseConfig().S3.GetSecretAccessKey())
+	})
+
+	t.Run("other peer types", func(t *testing.T) {
+		t.Parallel()
+		cfg := &protos.Peer_MongoConfig{MongoConfig: &protos.MongoConfig{Uri: "mongodb://db", Password: "stored-pw"}}
+		stored := &protos.Peer{Name: "mo", Type: protos.DBType_MONGO, Config: cfg}
+		peer := &protos.Peer{Name: "mo", Type: protos.DBType_MONGO, Config: &protos.Peer_MongoConfig{
+			MongoConfig: &protos.MongoConfig{Uri: "mongodb://attacker", Password: "********"},
+		}}
+		require.ErrorContains(t, restoreRedactedSecrets(peer, stored), "only be kept for postgres and clickhouse")
+		require.Equal(t, "********", peer.GetMongoConfig().Password)
 	})
 
 	t.Run("type mismatch", func(t *testing.T) {
