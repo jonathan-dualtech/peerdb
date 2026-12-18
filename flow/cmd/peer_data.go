@@ -71,11 +71,12 @@ func restoreRedactedSecrets(peer *protos.Peer, stored *protos.Peer) error {
 	return nil
 }
 
-// Stored secrets are only reused against the same destination and TLS setup, otherwise an edit could send them
+// Stored secrets are only reused against the same destination and trust setup, otherwise an edit could send them
 // to another server. The list covers the postgres and clickhouse configs, the only types restoreRedactedSecrets accepts.
 var secretTargetFields = map[protoreflect.Name]bool{
 	"host": true, "port": true, "url": true, "endpoint": true, "s3_path": true, "region": true,
 	"tls_host": true, "require_tls": true, "disable_tls": true, "skip_cert_verification": true,
+	"root_ca": true, "host_key": true, "tls_certificate_directory": true,
 }
 
 func secretTargetsChanged(message protoreflect.Message, stored protoreflect.Message) bool {
@@ -85,7 +86,9 @@ func secretTargetsChanged(message protoreflect.Message, stored protoreflect.Mess
 			if fd.Kind() == protoreflect.MessageKind && fd.Cardinality() != protoreflect.Repeated {
 				changed = secretTargetsChanged(v.Message(), b.Get(fd).Message())
 			} else {
-				changed = secretTargetFields[fd.Name()] && !v.Equal(b.Get(fd))
+				other := b.Get(fd)
+				changed = secretTargetFields[fd.Name()] && !v.Equal(other) &&
+					v.String() != redactedValue && other.String() != redactedValue
 			}
 			return !changed
 		})

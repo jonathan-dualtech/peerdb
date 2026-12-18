@@ -169,12 +169,15 @@ func TestRestoreRedactedSecrets(t *testing.T) {
 		"ssh host changed": func(c *protos.PostgresConfig) { c.SshConfig.Host = "attacker" },
 		"ssh removed":      func(c *protos.PostgresConfig) { c.SshConfig = nil },
 		"tls skipped":      func(c *protos.PostgresConfig) { c.SkipCertVerification = true },
+		"root ca replaced": func(c *protos.PostgresConfig) { c.RootCa = proto.String("attacker-ca") },
+		"root ca removed":  func(c *protos.PostgresConfig) { c.RootCa = nil },
+		"host key removed": func(c *protos.PostgresConfig) { c.SshConfig.HostKey = "" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			newCfg := func() *protos.PostgresConfig {
-				return &protos.PostgresConfig{Host: "db", Port: 5432, Password: "stored-pw",
-					SshConfig: &protos.SSHConfig{Host: "bastion", Port: 22}}
+				return &protos.PostgresConfig{Host: "db", Port: 5432, Password: "stored-pw", RootCa: proto.String("ca"),
+					SshConfig: &protos.SSHConfig{Host: "bastion", Port: 22, HostKey: "hk"}}
 			}
 			stored := &protos.Peer{Name: "pg", Type: protos.DBType_POSTGRES,
 				Config: &protos.Peer_PostgresConfig{PostgresConfig: newCfg()}}
