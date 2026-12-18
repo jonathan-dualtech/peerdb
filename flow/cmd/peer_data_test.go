@@ -13,7 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/PeerDB-io/peerdb/flow/generated/protos"
 	"github.com/PeerDB-io/peerdb/flow/pkg/common"
 	"github.com/PeerDB-io/peerdb/flow/shared/exceptions"
 )
@@ -97,4 +99,77 @@ func TestNewPeerConnectorApiError(t *testing.T) {
 			require.Equal(t, common.ErrorInfoReasonSourceConnectionFailed, info.Reason)
 		})
 	}
+}
+
+func TestRestoreRedactedSecrets(t *testing.T) {
+	t.Parallel()
+
+	t.Run("postgres", func(t *testing.T) {
+		t.Parallel()
+		stored := &protos.Peer{Name: "pg", Type: protos.DBType_POSTGRES, Config: &protos.Peer_PostgresConfig{
+			PostgresConfig: &protos.PostgresConfig{
+				Host:      "old-host",
+				Password:  "stored-pw",
+				RootCa:    proto.String("stored-ca"),
+				SshConfig: &protos.SSHConfig{Host: "bastion", PrivateKey: "stored-ssh-key"},
+				ClientTls: &protos.ClientTlsConfig{Certificate: "stored-cert", PrivateKey: "stored-key"},
+			},
+		}}
+		peer := &protos.Peer{Name: "pg", Type: protos.DBType_POSTGRES, Config: &protos.Peer_PostgresConfig{
+			PostgresConfig: &protos.PostgresConfig{
+				Host:      "new-host",
+				Password:  "********",
+				RootCa:    proto.String("********"),
+				SshConfig: &protos.SSHConfig{Host: "bastion", PrivateKey: "********"},
+				ClientTls: &protos.ClientTlsConfig{Certificate: "new-cert", PrivateKey: ""},
+			},
+		}}
+
+		require.NoError(t, restoreRedactedSecrets(peer, stored))
+		cfg := peer.GetPostgresConfig()
+		require.Equal(t, "new-host", cfg.Host)
+		require.Equal(t, "stored-pw", cfg.Password)
+		require.Equal(t, "stored-ca", cfg.GetRootCa())
+		require.Equal(t, "stored-ssh-key", cfg.SshConfig.PrivateKey)
+		require.Equal(t, "new-cert", cfg.ClientTls.Certificate)
+		require.Empty(t, cfg.ClientTls.PrivateKey)
+	})
+
+	t.Run("clickhouse", func(t *testing.T) {
+		t.Parallel()
+		stored := &protos.Peer{Name: "ch", Type: protos.DBType_CLICKHOUSE, Config: &protos.Peer_ClickhouseConfig{
+			ClickhouseConfig: &protos.ClickhouseConfig{
+				Password:        "stored-pw",
+				SecretAccessKey: "stored-secret",
+				Certificate:     proto.String("stored-cert"),
+			},
+		}}
+		peer := &protos.Peer{Name: "ch", Type: protos.DBType_CLICKHOUSE, Config: &protos.Peer_ClickhouseConfig{
+			ClickhouseConfig: &protos.ClickhouseConfig{
+				Password:        "",
+				SecretAccessKey: "********",
+				Certificate:     proto.String("********"),
+				RootCa:          proto.String("********"),
+			},
+		}}
+
+		require.NoError(t, restoreRedactedSecrets(peer, stored))
+		cfg := peer.GetClickhouseConfig()
+		require.Empty(t, cfg.Password)
+		require.Equal(t, "stored-secret", cfg.SecretAccessKey)
+		require.Equal(t, "stored-cert", cfg.GetCertificate())
+		require.Nil(t, cfg.RootCa)
+	})
+
+	t.Run("type mismatch", func(t *testing.T) {
+		t.Parallel()
+		stored := &protos.Peer{Name: "x", Type: protos.DBType_CLICKHOUSE, Config: &protos.Peer_ClickhouseConfig{
+			ClickhouseConfig: &protos.ClickhouseConfig{Password: "stored-pw"},
+		}}
+		peer := &protos.Peer{Name: "x", Type: protos.DBType_POSTGRES, Config: &protos.Peer_PostgresConfig{
+			PostgresConfig: &protos.PostgresConfig{Password: "********"},
+		}}
+		require.Error(t, restoreRedactedSecrets(peer, stored))
+		require.Equal(t, "********", peer.GetPostgresConfig().Password)
+	})
 }

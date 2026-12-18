@@ -2,6 +2,7 @@
 import { PeerSetter } from '@/app/dto/PeersDTO';
 import { PeerSetting } from '@/app/peers/create/[peerType]/helpers/common';
 import InfoPopover from '@/components/InfoPopover';
+import { ClickhouseConfig } from '@/grpc_generated/peers';
 import { Button } from '@/lib/Button/Button';
 import { Icon } from '@/lib/Icon/Icon';
 import { Label } from '@/lib/Label';
@@ -11,15 +12,23 @@ import { TextField } from '@/lib/TextField';
 import { Tooltip } from '@/lib/Tooltip';
 import Link from 'next/link';
 import { useState } from 'react';
-import { handleFieldChange } from './common';
+import { getConfigField, handleFieldChange } from './common';
+import { REDACTED, SavedSecret } from './SavedSecret';
 
 interface ConfigProps {
   settings: PeerSetting[];
   setter: PeerSetter;
+  config: ClickhouseConfig;
 }
 
-export default function ClickHouseForm({ settings, setter }: ConfigProps) {
-  const [show, setShow] = useState(false);
+export default function ClickHouseForm({
+  settings,
+  setter,
+  config,
+}: ConfigProps) {
+  const [show, setShow] = useState(!!config.s3);
+  const field = (setting: PeerSetting) =>
+    getConfigField(config, setting.field) as string | number | undefined;
 
   return (
     <>
@@ -47,6 +56,7 @@ export default function ClickHouseForm({ settings, setter }: ConfigProps) {
               action={
                 <div>
                   <Switch
+                    defaultChecked={!!field(setting)}
                     onCheckedChange={(val: boolean) =>
                       setting.stateHandler(val, setter)
                     }
@@ -86,19 +96,29 @@ export default function ClickHouseForm({ settings, setter }: ConfigProps) {
                     alignItems: 'center',
                   }}
                 >
-                  <TextField
-                    variant='simple'
-                    style={
-                      setting.type === 'file'
-                        ? { border: 'none', height: 'auto' }
-                        : { border: 'auto' }
-                    }
-                    type={setting.type}
-                    defaultValue={setting.default}
-                    onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                      handleFieldChange(e, setting, setter)
-                    }
-                  />
+                  {field(setting) === REDACTED ? (
+                    <SavedSecret
+                      onChange={() => setting.stateHandler('', setter)}
+                    />
+                  ) : (
+                    <TextField
+                      variant='simple'
+                      style={
+                        setting.type === 'file'
+                          ? { border: 'none', height: 'auto' }
+                          : { border: 'auto' }
+                      }
+                      type={setting.type}
+                      defaultValue={
+                        setting.type === 'file'
+                          ? undefined
+                          : (field(setting) ?? setting.default)
+                      }
+                      onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                        handleFieldChange(e, setting, setter)
+                      }
+                    />
+                  )}
                   {setting.tips && (
                     <InfoPopover
                       tips={setting.tips}
@@ -164,14 +184,23 @@ export default function ClickHouseForm({ settings, setter }: ConfigProps) {
                     alignItems: 'center',
                   }}
                 >
-                  <TextField
-                    variant='simple'
-                    onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                      handleFieldChange(e, setting, setter)
-                    }
-                    type={setting.type}
-                    placeholder={setting.placeholder}
-                  />
+                  {field(setting) === REDACTED ? (
+                    <SavedSecret
+                      onChange={() => setting.stateHandler('', setter)}
+                    />
+                  ) : (
+                    <TextField
+                      variant='simple'
+                      onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                        handleFieldChange(e, setting, setter)
+                      }
+                      type={setting.type}
+                      placeholder={setting.placeholder}
+                      defaultValue={
+                        setting.type === 'file' ? undefined : field(setting)
+                      }
+                    />
+                  )}
                   {setting.tips && <InfoPopover tips={setting.tips} />}
                 </div>
               }

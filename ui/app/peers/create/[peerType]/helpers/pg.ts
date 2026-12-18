@@ -54,6 +54,7 @@ export const postgresSetting: PeerSetting[] = [
   },
   {
     label: 'Require TLS?',
+    field: 'requireTls',
     stateHandler: (value, setter) =>
       setter((curr) => ({ ...curr, requireTls: value as boolean })),
     type: 'switch',
@@ -62,6 +63,7 @@ export const postgresSetting: PeerSetting[] = [
   },
   {
     label: 'Skip Certificate Verification?',
+    field: 'skipCertVerification',
     stateHandler: (value, setter) =>
       setter((curr) => ({ ...curr, skipCertVerification: value as boolean })),
     type: 'switch',
@@ -70,6 +72,7 @@ export const postgresSetting: PeerSetting[] = [
   },
   {
     label: 'Root Certificate',
+    field: 'rootCa',
     stateHandler: (value, setter) => {
       if (!value) {
         // remove key from state if empty

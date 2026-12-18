@@ -5,12 +5,14 @@ import { blankS3Setting } from './s3';
 export const clickhouseSetting: PeerSetting[] = [
   {
     label: 'Host',
+    field: 'host',
     stateHandler: (value, setter) =>
       setter((curr) => ({ ...curr, host: value as string })),
     tips: 'Specifies the IP host name or address on which ClickHouse is listening for TCP/IP connections from client applications.',
   },
   {
     label: 'Port',
+    field: 'port',
     stateHandler: (value, setter) =>
       setter((curr) => ({ ...curr, port: parseInt(value as string, 10) })),
     type: 'number', // type for textfield
@@ -19,12 +21,14 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'User',
+    field: 'user',
     stateHandler: (value, setter) =>
       setter((curr) => ({ ...curr, user: value as string })),
     tips: 'Specify the user that we should use to connect to this host.',
   },
   {
     label: 'Password',
+    field: 'password',
     stateHandler: (value, setter) =>
       setter((curr) => ({ ...curr, password: value as string })),
     type: 'password',
@@ -33,12 +37,14 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'Database',
+    field: 'database',
     stateHandler: (value, setter) =>
       setter((curr) => ({ ...curr, database: value as string })),
     tips: 'Specify which database to associate with this peer.',
   },
   {
     label: 'Cluster',
+    field: 'cluster',
     stateHandler: (value, setter) =>
       setter((curr) => ({ ...curr, cluster: value as string })),
     tips: 'Specify which cluster to associate with this peer. Not relevant on ClickHouse Cloud.',
@@ -46,6 +52,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'Replicated?',
+    field: 'replicated',
     stateHandler: (value, setter) =>
       setter((curr) => ({ ...curr, replicated: value as boolean })),
     type: 'switch',
@@ -54,6 +61,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'Disable TLS?',
+    field: 'disableTls',
     stateHandler: (value, setter) =>
       setter((curr) => ({ ...curr, disableTls: value as boolean })),
     type: 'switch',
@@ -62,6 +70,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'Certificate',
+    field: 'certificate',
     stateHandler: (value, setter) => {
       if (!value) {
         // remove key from state if empty
@@ -78,6 +87,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'Private Key',
+    field: 'privateKey',
     stateHandler: (value, setter) => {
       if (!value) {
         // remove key from state if empty
@@ -94,6 +104,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'Root Certificate',
+    field: 'rootCa',
     stateHandler: (value, setter) => {
       if (!value) {
         // remove key from state if empty
@@ -110,6 +121,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'TLS Certificate Directory',
+    field: 'tlsCertificateDirectory',
     stateHandler: (value, setter) => {
       if (!value) {
         setter((curr) => {
@@ -128,6 +140,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'S3 Path',
+    field: 's3.url',
     stateHandler: (value, setter) =>
       setter((curr) => ({
         ...curr,
@@ -143,6 +156,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'Access Key ID',
+    field: 's3.accessKeyId',
     stateHandler: (value, setter) =>
       setter((curr) => ({
         ...curr,
@@ -159,6 +173,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'Secret Access Key',
+    field: 's3.secretAccessKey',
     stateHandler: (value, setter) =>
       setter((curr) => ({
         ...curr,
@@ -175,6 +190,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'Region',
+    field: 's3.region',
     stateHandler: (value, setter) =>
       setter((curr) => ({
         ...curr,
@@ -189,6 +205,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'Endpoint',
+    field: 's3.endpoint',
     stateHandler: (value, setter) =>
       setter((curr) => ({
         ...curr,
@@ -206,6 +223,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'S3 Root Certificate',
+    field: 's3.rootCa',
     stateHandler: (value, setter) => {
       if (!value) {
         // remove key from state if empty
@@ -236,7 +254,7 @@ export const clickhouseSetting: PeerSetting[] = [
   },
   {
     label: 'S3 TLS Hostname',
-    field: 'tlsHost',
+    field: 's3.tlsHost',
     stateHandler: (value, setter) =>
       setter((curr) => ({
         ...curr,

@@ -30,11 +30,76 @@ func redactProto(message proto.Message) {
 		} else if fd.Kind() == protoreflect.StringKind {
 			redacted := proto.GetExtension(fd.Options().(*descriptorpb.FieldOptions), protos.E_PeerdbRedacted).(bool)
 			if redacted {
-				message.ProtoReflect().Set(fd, protoreflect.ValueOfString("********"))
+				message.ProtoReflect().Set(fd, protoreflect.ValueOfString(redactedValue))
 			}
 		}
 		return true
 	})
+}
+
+const redactedValue = "********"
+
+func isRedactedField(fd protoreflect.FieldDescriptor) bool {
+	return fd.Kind() == protoreflect.StringKind &&
+		proto.GetExtension(fd.Options().(*descriptorpb.FieldOptions), protos.E_PeerdbRedacted).(bool)
+}
+
+func hasRedactedValue(message protoreflect.Message) bool {
+	found := false
+	message.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Kind() == protoreflect.MessageKind && fd.Cardinality() != protoreflect.Repeated {
+			found = hasRedactedValue(v.Message())
+		} else {
+			found = isRedactedField(fd) && v.String() == redactedValue
+		}
+		return !found
+	})
+	return found
+}
+
+// restoreRedactedSecrets lets an edit send back the masked secrets GetPeerInfo returned
+// and keep the stored values, without the UI ever seeing them.
+func restoreRedactedSecrets(peer *protos.Peer, stored *protos.Peer) error {
+	if peer.Type != stored.Type {
+		return fmt.Errorf("peer %s is %s, not %s: masked secrets can only be kept for the same peer type",
+			peer.Name, stored.Type, peer.Type)
+	}
+	restoreRedactedFields(peer.ProtoReflect(), stored.ProtoReflect())
+	return nil
+}
+
+func restoreRedactedFields(message protoreflect.Message, stored protoreflect.Message) {
+	message.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Kind() == protoreflect.MessageKind && fd.Cardinality() != protoreflect.Repeated {
+			restoreRedactedFields(v.Message(), stored.Get(fd).Message())
+		} else if isRedactedField(fd) && v.String() == redactedValue {
+			if stored.Has(fd) {
+				message.Set(fd, stored.Get(fd))
+			} else {
+				message.Clear(fd)
+			}
+		}
+		return true
+	})
+}
+
+// resolveRedactedSecrets fills masked secrets from the catalog copy of the peer, if any were sent.
+func (h *FlowRequestHandler) resolveRedactedSecrets(ctx context.Context, peer *protos.Peer) APIError {
+	if !hasRedactedValue(peer.ProtoReflect()) {
+		return nil
+	}
+	stored, err := connectors.LoadPeer(ctx, h.pool, peer.Name)
+	if err != nil {
+		if _, ok := errors.AsType[*exceptions.NotFoundError](err); ok {
+			return NewFailedPreconditionApiError(
+				fmt.Errorf("peer %s has masked secrets but does not exist yet: %w", peer.Name, err))
+		}
+		return NewInternalApiError(fmt.Errorf("failed to load peer: %w", err))
+	}
+	if err := restoreRedactedSecrets(peer, stored); err != nil {
+		return NewFailedPreconditionApiError(err)
+	}
+	return nil
 }
 
 // newPeerConnectorApiError tags connector creation failures caused by an unreachable source,
