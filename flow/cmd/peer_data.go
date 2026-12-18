@@ -88,7 +88,7 @@ func secretTargetsChanged(message protoreflect.Message, stored protoreflect.Mess
 			} else {
 				other := b.Get(fd)
 				changed = secretTargetFields[fd.Name()] && !v.Equal(other) &&
-					v.String() != redactedValue && other.String() != redactedValue
+					!(isRedactedField(fd) && (v.String() == redactedValue || other.String() == redactedValue))
 			}
 			return !changed
 		})

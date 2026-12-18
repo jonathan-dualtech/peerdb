@@ -172,6 +172,7 @@ func TestRestoreRedactedSecrets(t *testing.T) {
 		"root ca replaced": func(c *protos.PostgresConfig) { c.RootCa = proto.String("attacker-ca") },
 		"root ca removed":  func(c *protos.PostgresConfig) { c.RootCa = nil },
 		"host key removed": func(c *protos.PostgresConfig) { c.SshConfig.HostKey = "" },
+		"tls host masked":  func(c *protos.PostgresConfig) { c.TlsHost = "********" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
