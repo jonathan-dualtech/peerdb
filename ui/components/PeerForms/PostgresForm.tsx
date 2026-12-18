@@ -164,6 +164,7 @@ export default function PostgresForm({
                   >
                     {getConfigField(config, setting.field) === REDACTED ? (
                       <SavedSecret
+                        isFile={setting.type === 'file'}
                         onChange={() => setting.stateHandler('', setter)}
                       />
                     ) : (
@@ -259,6 +260,7 @@ export default function PostgresForm({
                 >
                   {sshConfig[sshKey] === REDACTED ? (
                     <SavedSecret
+                      isFile={sshParam.type === 'file'}
                       onChange={() => sshParam.stateHandler('', setSSHConfig)}
                     />
                   ) : sshParam.label === 'SSH Private Key' ? (

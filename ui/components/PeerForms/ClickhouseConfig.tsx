@@ -98,6 +98,7 @@ export default function ClickHouseForm({
                 >
                   {field(setting) === REDACTED ? (
                     <SavedSecret
+                      isFile={setting.type === 'file'}
                       onChange={() => setting.stateHandler('', setter)}
                     />
                   ) : (
@@ -186,6 +187,7 @@ export default function ClickHouseForm({
                 >
                   {field(setting) === REDACTED ? (
                     <SavedSecret
+                      isFile={setting.type === 'file'}
                       onChange={() => setting.stateHandler('', setter)}
                     />
                   ) : (

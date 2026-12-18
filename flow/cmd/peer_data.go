@@ -27,11 +27,8 @@ func redactProto(message proto.Message) {
 	message.ProtoReflect().Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
 		if fd.Kind() == protoreflect.MessageKind {
 			redactProto(v.Message().Interface())
-		} else if fd.Kind() == protoreflect.StringKind {
-			redacted := proto.GetExtension(fd.Options().(*descriptorpb.FieldOptions), protos.E_PeerdbRedacted).(bool)
-			if redacted {
-				message.ProtoReflect().Set(fd, protoreflect.ValueOfString(redactedValue))
-			}
+		} else if isRedactedField(fd) {
+			message.ProtoReflect().Set(fd, protoreflect.ValueOfString(redactedValue))
 		}
 		return true
 	})
@@ -64,8 +61,33 @@ func restoreRedactedSecrets(peer *protos.Peer, stored *protos.Peer) error {
 		return fmt.Errorf("peer %s is %s, not %s: masked secrets can only be kept for the same peer type",
 			peer.Name, stored.Type, peer.Type)
 	}
+	if secretTargetsChanged(peer.ProtoReflect(), stored.ProtoReflect()) {
+		return fmt.Errorf("peer %s: host, port, url or endpoint changed, so its secrets must be entered again", peer.Name)
+	}
 	restoreRedactedFields(peer.ProtoReflect(), stored.ProtoReflect())
 	return nil
+}
+
+// stored secrets are only reused against the same destination, otherwise an edit could send them to another server
+var secretTargetFields = map[protoreflect.Name]bool{"host": true, "port": true, "url": true, "endpoint": true, "s3_path": true}
+
+func secretTargetsChanged(message protoreflect.Message, stored protoreflect.Message) bool {
+	changed := false
+	compare := func(a protoreflect.Message, b protoreflect.Message) {
+		a.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+			if fd.Kind() == protoreflect.MessageKind && fd.Cardinality() != protoreflect.Repeated {
+				changed = secretTargetsChanged(v.Message(), b.Get(fd).Message())
+			} else {
+				changed = secretTargetFields[fd.Name()] && !v.Equal(b.Get(fd))
+			}
+			return !changed
+		})
+	}
+	compare(message, stored)
+	if !changed {
+		compare(stored, message)
+	}
+	return changed
 }
 
 func restoreRedactedFields(message protoreflect.Message, stored protoreflect.Message) {

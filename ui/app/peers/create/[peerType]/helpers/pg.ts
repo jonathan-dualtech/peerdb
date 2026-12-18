@@ -207,7 +207,7 @@ export const postgresSetting: PeerSetting[] = [
   },
   {
     label: 'IAM Role to Assume',
-    field: 'awsAuth.role.assumeIamRole',
+    field: 'awsAuth.role.assumeRoleArn',
     stateHandler: (value, setter) =>
       setter((curr) => {
         let pgConfig = curr as PostgresConfig;
@@ -218,7 +218,7 @@ export const postgresSetting: PeerSetting[] = [
   },
   {
     label: 'Chained IAM Role to Assume',
-    field: 'awsAuth.role.chainedIamRole',
+    field: 'awsAuth.role.chainedRoleArn',
     stateHandler: (value, setter) =>
       setter((curr) => {
         let pgConfig = curr as PostgresConfig;

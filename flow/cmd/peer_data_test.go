@@ -108,7 +108,8 @@ func TestRestoreRedactedSecrets(t *testing.T) {
 		t.Parallel()
 		stored := &protos.Peer{Name: "pg", Type: protos.DBType_POSTGRES, Config: &protos.Peer_PostgresConfig{
 			PostgresConfig: &protos.PostgresConfig{
-				Host:      "old-host",
+				Host:      "db",
+				Database:  "old-db",
 				Password:  "stored-pw",
 				RootCa:    proto.String("stored-ca"),
 				SshConfig: &protos.SSHConfig{Host: "bastion", PrivateKey: "stored-ssh-key"},
@@ -117,7 +118,8 @@ func TestRestoreRedactedSecrets(t *testing.T) {
 		}}
 		peer := &protos.Peer{Name: "pg", Type: protos.DBType_POSTGRES, Config: &protos.Peer_PostgresConfig{
 			PostgresConfig: &protos.PostgresConfig{
-				Host:      "new-host",
+				Host:      "db",
+				Database:  "new-db",
 				Password:  "********",
 				RootCa:    proto.String("********"),
 				SshConfig: &protos.SSHConfig{Host: "bastion", PrivateKey: "********"},
@@ -127,7 +129,7 @@ func TestRestoreRedactedSecrets(t *testing.T) {
 
 		require.NoError(t, restoreRedactedSecrets(peer, stored))
 		cfg := peer.GetPostgresConfig()
-		require.Equal(t, "new-host", cfg.Host)
+		require.Equal(t, "new-db", cfg.Database)
 		require.Equal(t, "stored-pw", cfg.Password)
 		require.Equal(t, "stored-ca", cfg.GetRootCa())
 		require.Equal(t, "stored-ssh-key", cfg.SshConfig.PrivateKey)
@@ -161,6 +163,44 @@ func TestRestoreRedactedSecrets(t *testing.T) {
 		require.Nil(t, cfg.RootCa)
 	})
 
+	for name, mutate := range map[string]func(*protos.PostgresConfig){
+		"host changed":     func(c *protos.PostgresConfig) { c.Host = "attacker" },
+		"port changed":     func(c *protos.PostgresConfig) { c.Port = 6543 },
+		"ssh host changed": func(c *protos.PostgresConfig) { c.SshConfig.Host = "attacker" },
+		"ssh removed":      func(c *protos.PostgresConfig) { c.SshConfig = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			newCfg := func() *protos.PostgresConfig {
+				return &protos.PostgresConfig{Host: "db", Port: 5432, Password: "stored-pw",
+					SshConfig: &protos.SSHConfig{Host: "bastion", Port: 22}}
+			}
+			stored := &protos.Peer{Name: "pg", Type: protos.DBType_POSTGRES,
+				Config: &protos.Peer_PostgresConfig{PostgresConfig: newCfg()}}
+			cfg := newCfg()
+			cfg.Password = "********"
+			mutate(cfg)
+			peer := &protos.Peer{Name: "pg", Type: protos.DBType_POSTGRES,
+				Config: &protos.Peer_PostgresConfig{PostgresConfig: cfg}}
+			require.ErrorContains(t, restoreRedactedSecrets(peer, stored), "secrets must be entered again")
+			require.Equal(t, "********", peer.GetPostgresConfig().Password)
+		})
+	}
+
+	t.Run("clickhouse s3 endpoint changed", func(t *testing.T) {
+		t.Parallel()
+		stored := &protos.Peer{Name: "ch", Type: protos.DBType_CLICKHOUSE, Config: &protos.Peer_ClickhouseConfig{
+			ClickhouseConfig: &protos.ClickhouseConfig{Host: "ch", Port: 9000,
+				S3: &protos.S3Config{Url: "s3://b", Endpoint: proto.String("https://minio"), SecretAccessKey: proto.String("s")}},
+		}}
+		peer := &protos.Peer{Name: "ch", Type: protos.DBType_CLICKHOUSE, Config: &protos.Peer_ClickhouseConfig{
+			ClickhouseConfig: &protos.ClickhouseConfig{Host: "ch", Port: 9000,
+				S3: &protos.S3Config{Url: "s3://b", Endpoint: proto.String("https://attacker"), SecretAccessKey: proto.String("********")}},
+		}}
+		require.ErrorContains(t, restoreRedactedSecrets(peer, stored), "secrets must be entered again")
+		require.Equal(t, "********", peer.GetClickhouseConfig().S3.GetSecretAccessKey())
+	})
+
 	t.Run("type mismatch", func(t *testing.T) {
 		t.Parallel()
 		stored := &protos.Peer{Name: "x", Type: protos.DBType_CLICKHOUSE, Config: &protos.Peer_ClickhouseConfig{
@@ -169,7 +209,7 @@ func TestRestoreRedactedSecrets(t *testing.T) {
 		peer := &protos.Peer{Name: "x", Type: protos.DBType_POSTGRES, Config: &protos.Peer_PostgresConfig{
 			PostgresConfig: &protos.PostgresConfig{Password: "********"},
 		}}
-		require.Error(t, restoreRedactedSecrets(peer, stored))
+		require.ErrorContains(t, restoreRedactedSecrets(peer, stored), "masked secrets can only be kept for the same peer type")
 		require.Equal(t, "********", peer.GetPostgresConfig().Password)
 	})
 }

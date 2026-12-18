@@ -678,7 +678,7 @@ func (h *FlowRequestHandler) CreatePeer(
 	ctx context.Context,
 	req *protos.CreatePeerRequest,
 ) (*protos.CreatePeerResponse, APIError) {
-	if req.AllowUpdate && req.Peer != nil {
+	if req.Peer != nil {
 		if apiErr := h.resolveRedactedSecrets(ctx, req.Peer); apiErr != nil {
 			return nil, apiErr
 		}
